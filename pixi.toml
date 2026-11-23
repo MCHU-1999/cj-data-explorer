@@ -18,6 +18,8 @@ cgal-cpp = ">=6.2.1,<7"
 python = "3.13.18.*"
 eigen = ">=5.0.1,<6"
 tbb-devel = ">=2023.1.0,<2024"
+python-pdal = ">=3.5.5,<4"
+pyproj = ">=3.8.0,<4"
 
 [pypi-dependencies]
 numpy = ">=2.5.5, <3"

@@ -487,22 +487,24 @@ def diff_stats(d: Raster) -> dict[str, float]:
 # --------------------------------------------------------------------------
 if __name__ == "__main__":
 
+    DSM_BOUND = (573999.750000000000000, 6276000.250000000000000, 574999.750000000000000, 6277000.250000000000000)
+
     CITYJSON_PATH = Path("data_t0/toulouse.city.json")
     DSM_T0 = Path("data_t0/DSM.tif")
     DSM_T1 = Path("data_t1/DSM-cropped.tif")
     DSM_DIFF = Path("data_diff/DSM-diff-new.tif")
     DSM_CJ = Path("data_t0/DSM-cityjson.tif")
-    ORTHO_T1 = Path("/home/MCHu//Documents/projects/Toulouse_EO/results/Ortho.tif")
+    ORTHO_T1 = Path("/home/MCHu/Documents/projects/Toulouse_EO/results/Ortho.tif")
     GEOID = Path("data_t0/fr_ign_RAF20.tif")
 
 
-    tile = load_cityjson(CITYJSON_PATH)
-    print(f"Loaded file {CITYJSON_PATH}")
-    print(f"  - {len(tile.objects)} city objects, {len(tile.vertices)} vertices")
+    # tile = load_cityjson(CITYJSON_PATH)
+    # print(f"Loaded file {CITYJSON_PATH}")
+    # print(f"  - {len(tile.objects)} city objects, {len(tile.vertices)} vertices")
 
 
-    multi = tile.query_buildings(lambda b: len(tile.parts(b.id)) > 1)
-    multi.save("data_t0/multi.city.json")
+    # multi = tile.query_buildings(lambda b: len(tile.parts(b.id)) > 1)
+    # multi.save("data_t0/multi.city.json")
 
 
     # dsm_1 = load_dsm(DSM_T1)
@@ -513,7 +515,13 @@ if __name__ == "__main__":
     # print(f"Loaded file {DSM_T0}")
     # print(f"  - CRS: {dsm_0.crs}")
 
-    # clip_to_bounds("/home/MCHu//Documents/projects/Toulouse_EO/results/_DSM_IGN69.tif", "data_t1/_DSM-cropped.tif", tile.bounds(), bounds_crs=tile.crs, pad=0.5)
+    clip_to_bounds(
+        "/home/MCHu//Documents/projects/Toulouse_EO/results/_DSM_IGN69.tif",
+        "data_t1/_DSM-cropped.tif",
+        DSM_BOUND,
+        bounds_crs='EPSG:2154',
+        pad=0.5
+    )
 
     # cj_dsm = cityjson_to_dsm(tile, like=dsm_0, res=0.1, lod="2.2", semantic="RoofSurface", keep_like=True)
     # cj_dsm.save(DSM_CJ)
