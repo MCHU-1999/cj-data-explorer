@@ -19,6 +19,7 @@ from cj_measure import CityJSON, Raster
 
 COLOURS = {"RoofSurface": (230, 60, 40), "WallSurface": (40, 200, 230)}
 GREY = (128, 128, 128)
+LIGHT = np.array([-0.5, 0.5, np.sqrt(0.5)])         # towards the light: azimuth 315, altitude 45
 
 
 def triangulate(rings):
@@ -30,6 +31,15 @@ def triangulate(rings):
     return earcut.triangulate_float64(xy, ends).reshape(-1, 3)
 
 
+def shading(surface):
+    """Brightness (0-1) of a surface from its orientation to LIGHT. Half-Lambert: faces turned
+    away from the light still differ from each other. Needs outward-facing exterior rings."""
+    ring = surface.rings[0] - surface.rings[0][0]
+    normal = np.cross(ring, np.roll(ring, -1, axis=0)).sum(axis=0)      # Newell
+    length = np.linalg.norm(normal)
+    return 0.5 + 0.5 * (normal @ LIGHT) / length if length > 0 else 0.5
+
+
 def _mesh(positions, faces, colours):
     """pyrender mesh; every triangle is drawn in both windings (orientation isn't reliable)."""
     faces = np.vstack([faces, faces[:, ::-1]])
@@ -38,10 +48,12 @@ def _mesh(positions, faces, colours):
                                              indices=faces.astype(np.uint32))])
 
 
-def building_mesh(tile: CityJSON, origin, lod="2.2", colours=COLOURS, default=None, by_id=False):
+def building_mesh(tile: CityJSON, origin, lod="2.2", colours=COLOURS, default=None,
+                  by_id=False, shade=False):
     """One mesh of all surfaces at `lod`, each vertex coloured by its surface class.
     Surfaces whose class is not in `colours` are dropped, unless `default` gives a colour.
-    by_id: give every surface its own colour instead (its index as a 24-bit RGB number)."""
+    by_id: give every surface its own colour instead (its index as a 24-bit RGB number).
+    shade: darken each surface by its orientation, see shading()."""
     surfs = [s for o in tile.objects.values() for s in o.surfaces(lod)
              if s.semantic in colours or default is not None]
     verts = [np.vstack(s.rings) - origin for s in surfs]
@@ -51,6 +63,8 @@ def building_mesh(tile: CityJSON, origin, lod="2.2", colours=COLOURS, default=No
         rgbs = [(i >> 16, i >> 8 & 255, i & 255) for i in range(1, len(surfs) + 1)]   # 0 = empty
     else:
         rgbs = [colours.get(s.semantic, default) for s in surfs]
+        if shade:
+            rgbs = [np.multiply(rgb, shading(s)) for rgb, s in zip(rgbs, surfs)]
     cols = np.vstack([np.tile([*rgb, 255], (len(v), 1)) for rgb, v in zip(rgbs, verts)])
     return _mesh(np.vstack(verts), faces, cols)
 

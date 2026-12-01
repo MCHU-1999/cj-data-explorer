@@ -498,9 +498,9 @@ if __name__ == "__main__":
     GEOID = Path("data_t0/fr_ign_RAF20.tif")
 
 
-    # tile = load_cityjson(CITYJSON_PATH)
-    # print(f"Loaded file {CITYJSON_PATH}")
-    # print(f"  - {len(tile.objects)} city objects, {len(tile.vertices)} vertices")
+    tile = load_cityjson(CITYJSON_PATH)
+    print(f"Loaded file {CITYJSON_PATH}")
+    print(f"  - {len(tile.buildings())} buildings, {len(tile.vertices)} vertices")
 
 
     # multi = tile.query_buildings(lambda b: len(tile.parts(b.id)) > 1)
@@ -515,13 +515,13 @@ if __name__ == "__main__":
     # print(f"Loaded file {DSM_T0}")
     # print(f"  - CRS: {dsm_0.crs}")
 
-    clip_to_bounds(
-        "/home/MCHu//Documents/projects/Toulouse_EO/results/_DSM_IGN69.tif",
-        "data_t1/_DSM-cropped.tif",
-        DSM_BOUND,
-        bounds_crs='EPSG:2154',
-        pad=0.5
-    )
+    # clip_to_bounds(
+    #     "/home/MCHu//Documents/projects/Toulouse_EO/results/_DSM_IGN69.tif",
+    #     "data_t1/_DSM-cropped.tif",
+    #     DSM_BOUND,
+    #     bounds_crs='EPSG:2154',
+    #     pad=0.5
+    # )
 
     # cj_dsm = cityjson_to_dsm(tile, like=dsm_0, res=0.1, lod="2.2", semantic="RoofSurface", keep_like=True)
     # cj_dsm.save(DSM_CJ)
