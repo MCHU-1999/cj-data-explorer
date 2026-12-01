@@ -57,7 +57,10 @@ def load_internal_param(path):
 
 
 def load_external_param(path):
-    """Projection centre C and rotation R (camera -> world)."""
+    """
+    Projection centre C and rotation R (camera -> world).
+    Ellipsoidal height is converted to altitude using the geoid model.
+    """
     root = ET.parse(path).getroot()
     R = np.array([numbers(root, "L1"), numbers(root, "L2"), numbers(root, "L3")])
     C = numbers(root, "Centre")

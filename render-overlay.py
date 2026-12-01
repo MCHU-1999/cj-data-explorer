@@ -30,7 +30,7 @@ warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)   # raw imag
 TEST_OVERLAY = f"{TEST_T1_DIR}/overlay.jpg"
 OVERLAY_DIR = f"{T1_OUTPUT_DIR}/overlay"
 LOD = "2.2"
-SCALE = 0.25                                    # render size relative to the full image
+SCALE = 0.5                                     # render size relative to the full image
 ALPHA = 0.45                                    # opacity of the rendered colours
 ID_ZNEAR = 100                                  # near plane (m): far enough for a precise depth buffer
 
