@@ -38,16 +38,20 @@ def _mesh(positions, faces, colours):
                                              indices=faces.astype(np.uint32))])
 
 
-def building_mesh(tile: CityJSON, origin, lod="2.2", colours=COLOURS, default=None):
+def building_mesh(tile: CityJSON, origin, lod="2.2", colours=COLOURS, default=None, by_id=False):
     """One mesh of all surfaces at `lod`, each vertex coloured by its surface class.
-    Surfaces whose class is not in `colours` are dropped, unless `default` gives a colour."""
+    Surfaces whose class is not in `colours` are dropped, unless `default` gives a colour.
+    by_id: give every surface its own colour instead (its index as a 24-bit RGB number)."""
     surfs = [s for o in tile.objects.values() for s in o.surfaces(lod)
              if s.semantic in colours or default is not None]
     verts = [np.vstack(s.rings) - origin for s in surfs]
     starts = np.cumsum([0] + [len(v) for v in verts[:-1]])
     faces = np.vstack([triangulate(s.rings) + i for s, i in zip(surfs, starts)])
-    cols = np.vstack([np.tile([*colours.get(s.semantic, default), 255], (len(v), 1))
-                      for s, v in zip(surfs, verts)])
+    if by_id:
+        rgbs = [(i >> 16, i >> 8 & 255, i & 255) for i in range(1, len(surfs) + 1)]   # 0 = empty
+    else:
+        rgbs = [colours.get(s.semantic, default) for s in surfs]
+    cols = np.vstack([np.tile([*rgb, 255], (len(v), 1)) for rgb, v in zip(rgbs, verts)])
     return _mesh(np.vstack(verts), faces, cols)
 
 
