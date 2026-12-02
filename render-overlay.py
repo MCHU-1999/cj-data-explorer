@@ -9,9 +9,11 @@ how well model and images line up. Writes the layers shown by viewer.py (-k, def
   surfaces   roofs red, walls cyan
   shaded     white buildings, brightness from the orientation of each surface
   edges      white lines: every visible edge between two surfaces
+  ids        not drawn: which object (BuildingPart) each pixel shows, 0 = none; uint32.
+             ids.json next to it: object ID of each number, and its box in the image
 
 Except for the footprint, only what the camera sees is drawn (hidden surfaces are occluded).
-All layers but the photo are RGBA with premultiplied alpha.
+All drawn layers but the photo are RGBA with premultiplied alpha.
 
 Each image <name>.tif is matched with Orientation-<name>.tif.xml in the external
 orientation directory.
@@ -19,6 +21,7 @@ orientation directory.
 Camera conventions: see camera.py.
 """
 import argparse
+import json
 import os
 import warnings
 
@@ -27,15 +30,15 @@ import rasterio
 from rasterio.enums import Resampling
 from rasterio.errors import NotGeoreferencedWarning
 
-from camera import (CITYJSON, EXTERNAL_XML, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PHOTO,
+from camera import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PHOTO,
                     T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, TEST_LAYERS_DIR, TEST_T1_DIR,
-                    layer_path, list_images, load_camera, load_cameras)
+                    ids_info_path, layer_path, list_images, load_camera, load_cameras)
 from cj_measure import load_cityjson
 from render import COLOURS, building_mesh, render
 
 warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)   # raw image: no georef
 
-KINDS = (PHOTO, *LAYERS)
+KINDS = (PHOTO, *LAYERS, IDS)
 LOD = "2.2"
 SCALE = 0.5                                     # render size relative to the full image
 ID_ZNEAR = 100                                  # near plane (m): far enough for a precise depth buffer
@@ -50,15 +53,37 @@ SHADED_COLOURS = dict.fromkeys(COLOURS, (255, 255, 255))
 
 def build_meshes(tile, origin, kinds):
     """The meshes the requested kinds need: {mesh name: mesh}. Same for every image."""
-    wanted = {                                  # mesh name: (kind that needs it, options)
-        "class": ("surfaces", {}),
-        "id": ("edges", dict(by_id=True)),
-        "shaded": ("shaded", dict(colours=SHADED_COLOURS, shade=True)),
-        "ground": ("footprint", dict(colours=FOOTPRINT_COLOUR)),
-        "ground_id": ("footprint", dict(colours=FOOTPRINT_COLOUR, by_id=True)),
+    wanted = {                                  # mesh name: (kinds that need it, options)
+        "class": (("surfaces",), {}),
+        "id": (("edges", IDS), dict(by_id=True)),
+        "shaded": (("shaded",), dict(colours=SHADED_COLOURS, shade=True)),
+        "ground": (("footprint",), dict(colours=FOOTPRINT_COLOUR)),
+        "ground_id": (("footprint",), dict(colours=FOOTPRINT_COLOUR, by_id=True)),
     }
     return {name: building_mesh(tile, origin, LOD, **options)
-            for name, (kind, options) in wanted.items() if kind in kinds}
+            for name, (needed_by, options) in wanted.items() if set(needed_by) & set(kinds)}
+
+
+def surface_objects(tile):
+    """The objects of the "id" mesh, and for each of its surface numbers (0 = empty) the
+    object number (1-based, 0 = none). Same surface order as building_mesh(by_id=True)."""
+    owners = [o.id for o in tile.objects.values() for s in o.surfaces(LOD) if s.semantic in COLOURS]
+    objects = list(dict.fromkeys(owners))       # in file order, without repeats
+    number = {oid: i for i, oid in enumerate(objects, 1)}
+    return objects, np.array([0] + [number[oid] for oid in owners], np.uint32)
+
+
+def object_boxes(tile, objects, cam):
+    """Box (u0, v0, u1, v1) of each object in full-image pixels; None if it isn't in the image."""
+    w, h = cam.size
+    boxes = []
+    for oid in objects:
+        rings = [ring for s in tile.objects[oid].surfaces(LOD) for ring in s.rings]
+        uv, depth = cam.project(np.vstack(rings))
+        (u0, v0), (u1, v1) = uv.min(axis=0), uv.max(axis=0)
+        inside = np.all(depth > 0) and u1 > 0 and v1 > 0 and u0 < w and v0 < h
+        boxes.append([round(float(c), 1) for c in (u0, v0, u1, v1)] if inside else None)
+    return boxes
 
 
 def surface_edges(id_mesh, cam, origin, scale):
@@ -110,7 +135,23 @@ def write_layer(path, pixels):
     os.replace(part, path)                      # an interrupted run leaves no broken layer
 
 
-def process(cam, meshes, origin, kinds, layers_dir, scale):
+def write_ids(path, ids, info):
+    """Object numbers (h, w) as a lossless tiled TIFF, without overviews (averaging numbers
+    makes no sense; the viewer reads single pixels), and their objects in ids.json."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    h, w = ids.shape
+    part = path + ".part"
+    with rasterio.open(part, "w", driver="GTiff", width=w, height=h, count=1, dtype="uint32",
+                       tiled=True, blockxsize=512, blockysize=512, compress="DEFLATE") as dst:
+        dst.write(ids, 1)
+    info_path = os.path.splitext(path)[0] + ".json"
+    with open(info_path + ".part", "w") as fh:
+        json.dump(info, fh)
+    os.replace(info_path + ".part", info_path)
+    os.replace(part, path)
+
+
+def process(cam, meshes, origin, kinds, layers_dir, scale, tile):
     """Write the requested kinds for one image."""
     def write(layer, pixels):
         path = layer_path(layers_dir, cam.name, layer)
@@ -133,6 +174,14 @@ def process(cam, meshes, origin, kinds, layers_dir, scale):
     if "edges" in kinds:
         edge = surface_edges(meshes["id"], cam, origin, scale)
         write("edges", rgba((255, 255, 255), edge.astype(np.float32)))
+    if IDS in kinds:
+        objects, number = surface_objects(tile)
+        rgb, _ = render([meshes["id"]], cam, origin, scale, znear=ID_ZNEAR)
+        surface = rgb.astype(np.int32) @ [1 << 16, 1 << 8, 1]
+        path = layer_path(layers_dir, cam.name, IDS)
+        write_ids(path, number[surface], {"size": [int(v) for v in cam.size], "objects": objects,
+                                          "boxes": object_boxes(tile, objects, cam)})
+        print(f"  wrote {path} and {ids_info_path(layers_dir, cam.name)}", flush=True)
 
 
 def main():
@@ -184,12 +233,12 @@ def main():
     meshes = build_meshes(tile, origin, args.kinds)
 
     if args.test:
-        process(cams[0], meshes, origin, args.kinds, TEST_LAYERS_DIR, SCALE)
+        process(cams[0], meshes, origin, args.kinds, TEST_LAYERS_DIR, SCALE, tile)
         return
     print(f"images = {len(cams)}")
     for i, cam in enumerate(cams, 1):
         print(f"[{i}/{len(cams)}] {cam.name}", flush=True)
-        process(cam, meshes, origin, args.kinds, args.layers_dir, args.scale)
+        process(cam, meshes, origin, args.kinds, args.layers_dir, args.scale, tile)
 
 
 if __name__ == "__main__":

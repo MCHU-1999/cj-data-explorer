@@ -43,6 +43,7 @@ TEST_LAYERS_DIR = f"{TEST_T1_DIR}/layers"
 PHOTO = "photo"                                 # the base image
 SURFACES, SHADE = "surfaces", "shaded"          # SHADE darkens the surfaces (multiply)
 LAYERS = (SURFACES, SHADE, "footprint", "edges")    # drawn over it, bottom to top
+IDS = "ids"                                     # not drawn: which object each pixel shows
 
 MICMAC_SIDE_FILES = ("MTD-", "Masq-", "Ortho-", "Densite_")
 
@@ -120,10 +121,25 @@ def list_images(paths):
     return out
 
 
+def oriented_images(paths, external_dir):
+    """Images with an orientation file, whether their layers are generated or not."""
+    images = [p for p in list_images(paths)
+              if not os.path.basename(p).startswith(MICMAC_SIDE_FILES)
+              and os.path.exists(os.path.join(external_dir, f"Orientation-{os.path.basename(p)}.xml"))]
+    if not images:
+        raise SystemExit(f"no image in {paths} has an orientation file in {external_dir}")
+    return images
+
+
 def layer_path(layers_dir, image, layer):
     """<layers_dir>/<image name without extension>/<layer>.tif"""
     stem = os.path.splitext(os.path.basename(image))[0]
     return os.path.join(layers_dir, stem, f"{layer}.tif")
+
+
+def ids_info_path(layers_dir, image):
+    """<layers_dir>/<image name without extension>/ids.json: the objects of the IDS layer."""
+    return os.path.splitext(layer_path(layers_dir, image, IDS))[0] + ".json"
 
 
 # --------------------------------------------------------------------------

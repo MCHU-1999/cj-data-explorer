@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """
 Two synchronised views of one oriented image, each with its own layers and opacities.
-Only opens files: the layers are generated beforehand by render-overlay.py.
+The layers of all buildings are generated beforehand by render-overlay.py.
 
-  drag            pan                       f / double-click   fit the whole image
+  drag            pan                       f                  fit the whole image
   wheel           zoom at the cursor        left / right       previous / next image
-The cross marks where the cursor of the other view is.
+  double-click    on a building: select it (show its BuildingPart ID) and zoom on it
+  i / Isolate     toggle: draw the layers of the selected part only (rendered on demand,
+                  x-ray), following the selection; Esc: off, back to all buildings
+  s               screenshot of the right view, as shown -> ~/Pictures/bd-viewer-screenshots/
+The cross marks where the cursor of the other view is. Double-click needs the ids layer
+(render-overlay.py -k ids). Changing image keeps the part.
 """
 import argparse
+import json
 import os
 import shlex
+import time
 import tkinter as tk
 import warnings
 from collections import OrderedDict
@@ -23,8 +30,11 @@ from rasterio.enums import Resampling
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.windows import Window
 
-from camera import (IMAGE, LAYERS, LAYERS_DIR, MICMAC_SIDE_FILES, PHOTO, SHADE, SURFACES,
-                    T1_EXTERNAL, T1_INPUT_DIR, TEST_LAYERS_DIR, TEST_T1_DIR, layer_path, list_images)
+from camera import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PHOTO,
+                    SHADE, SURFACES, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, TEST_LAYERS_DIR,
+                    TEST_T1_DIR, ids_info_path, layer_path, load_camera, oriented_images)
+from cj_measure import load_cityjson
+from part_render import render_part
 
 warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)   # raw image: no georef
 
@@ -34,11 +44,33 @@ WHEEL_STEP = 1.25
 CACHE_WINDOWS = 24                              # layer windows kept in memory
 DEFAULT_LAYERS = (("footprint", SHADE), (SURFACES, SHADE, "edges"))    # ticked at start: left, right
 DEFAULT_OPACITY = {SURFACES: 45, "footprint": 100, "edges": 100}    # %
+PART_MARGIN = 0.15                              # around a double-clicked part, of its larger side
+MIN_PART_MARGIN = 15                            # photo pixels
+SCREENSHOT_DIR = os.path.expanduser("~/Pictures/bd-viewer-screenshots")
+NOTE_MS = 4000                                  # how long the "saved" note stays
 
 
 # --------------------------------------------------------------------------
 # Reading and blending
 # --------------------------------------------------------------------------
+
+def blend(out, pixels, layer, opacity):
+    """Blend one layer (premultiplied RGBA) over `out` (RGB float32), in place.
+    SHADE multiplies what is below it, at full strength whatever the surfaces' opacity."""
+    if layer == SHADE:                          # 1 outside the buildings
+        out *= (255 - pixels[..., 3:] + pixels[..., :3]) / 255
+    else:
+        out *= 1 - pixels[..., 3:] * (opacity / 255)
+        out += pixels[..., :3] * opacity
+
+
+@dataclass
+class Isolated:
+    """One part rendered alone in the current image (part_render.render_part)."""
+    oid: str
+    rendered: object                # part_render.Rendered
+    image_size: tuple               # full image (w, h): the units of rendered.crop / .box
+
 
 @dataclass(frozen=True)
 class Viewport:
@@ -56,6 +88,7 @@ class LayerStack:
     def __init__(self, layers_dir, image):
         self.image = image
         self.layers_dir, self.files = layers_dir, {}
+        self.ids = self.ids_info = None         # the IDS layer, not drawn
         self.cache = OrderedDict()
         self.find_files()
 
@@ -65,6 +98,28 @@ class LayerStack:
             path = layer_path(self.layers_dir, self.image, layer)
             if layer not in self.files and os.path.exists(path):
                 self.files[layer] = rasterio.open(path)
+        path, info = layer_path(self.layers_dir, self.image, IDS), ids_info_path(self.layers_dir, self.image)
+        if self.ids is None and os.path.exists(path) and os.path.exists(info):
+            with open(info) as fh:
+                self.ids_info = json.load(fh)
+            self.ids = rasterio.open(path)
+
+    def pick(self, x, y):
+        """The object at photo pixel x, y -> (object ID, its box (x0, y0, x1, y1) in photo
+        pixels or None); None if there is no object there."""
+        src = self.ids
+        col, row = int(x * src.width / self.size[0]), int(y * src.height / self.size[1])
+        if not (0 <= col < src.width and 0 <= row < src.height):
+            return None
+        number = int(src.read(1, window=Window(col, row, 1, 1))[0, 0])
+        if number == 0:
+            return None
+        info = self.ids_info
+        box = info["boxes"][number - 1]
+        if box is not None:                     # full-image pixels -> photo pixels
+            sx, sy = self.size[0] / info["size"][0], self.size[1] / info["size"][1]
+            box = box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy
+        return info["objects"][number - 1], box
 
     def __contains__(self, layer):
         return layer in self.files
@@ -76,6 +131,8 @@ class LayerStack:
     def close(self):
         for src in self.files.values():
             src.close()
+        if self.ids is not None:
+            self.ids.close()
 
     def window(self, layer, view):
         """The layer resampled to the viewport -> (pixels (h, w, bands) float32, x, y), where
@@ -128,12 +185,19 @@ class LayerStack:
             part = out[y:y + h, x:x + w]
             if layer == PHOTO:
                 part[:] = pixels
-            elif layer == SHADE:                # 1 outside the buildings
-                part *= (255 - pixels[..., 3:] + pixels[..., :3]) / 255
-            else:                               # premultiplied alpha
-                part *= 1 - pixels[..., 3:] * (opacity / 255)
-                part += pixels[..., :3] * opacity
+            else:
+                blend(part, pixels, layer, opacity)
         return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+
+
+def compose_isolated(rendered, opacities):
+    """The crop of an isolated part: its full-resolution photo with its layers -> PIL image."""
+    out = rendered.photo.copy()
+    for layer in LAYERS:
+        opacity = opacities.get(layer, 0)
+        if opacity and layer in rendered.layers:
+            blend(out, rendered.layers[layer], layer, opacity)
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
 
 
 # --------------------------------------------------------------------------
@@ -150,6 +214,8 @@ class Pane:
                                 highlightthickness=0, cursor="crosshair", width=800, height=600)
         self.canvas.grid(row=1, column=column, sticky="nsew", padx=2)
         self.photo = None                       # keeps the Tk image alive
+        self.view = None                        # what the canvas shows (PIL), for screenshots
+        self.isolated = None                    # (key, composed crop) of the isolated part
         self.item = self.canvas.create_image(0, 0, anchor="nw")
         self.cross = [self.canvas.create_line(0, 0, 0, 0, fill="#00ff00", state="hidden")
                       for _ in range(2)]
@@ -183,7 +249,7 @@ class Pane:
         c.bind("<B1-Motion>", lambda e: (app.drag(e), app.point(self, e)))
         c.bind("<Motion>", lambda e: app.point(self, e))
         c.bind("<Leave>", lambda e: app.point(self, None))
-        c.bind("<Double-Button-1>", lambda e: app.fit())
+        c.bind("<Double-Button-1>", lambda e: app.double_click(self, e))
         c.bind("<MouseWheel>", lambda e: app.wheel(self, e, e.delta > 0))      # Windows, macOS
         c.bind("<Button-4>", lambda e: app.wheel(self, e, True))               # Linux
         c.bind("<Button-5>", lambda e: app.wheel(self, e, False))
@@ -200,12 +266,40 @@ class Pane:
     def draw(self):
         if self.app.stack is None or PHOTO not in self.app.stack:
             self.canvas.itemconfig(self.item, image="")
-            self.photo = None
+            self.photo = self.view = None
             return
         opacities = {layer: 1 if layer == SHADE else self.opacity[layer].get() / 100
                      for layer in self.ticked()}
-        self.photo = ImageTk.PhotoImage(self.app.stack.compose(self.app.viewport(self), opacities))
+        view = self.app.viewport(self)
+        if self.app.isolated is None:
+            self.view = self.app.stack.compose(view, opacities)
+        else:                                   # photo only, then the part's own crop over it
+            self.view = self.app.stack.compose(view, {})
+            self.paste_isolated(view, opacities)
+        self.photo = ImageTk.PhotoImage(self.view)
         self.canvas.itemconfig(self.item, image=self.photo)
+
+    def paste_isolated(self, view, opacities):
+        """Draw the isolated part's crop (full-resolution photo + its layers) where it is."""
+        iso = self.app.isolated
+        r = iso.rendered
+        key = id(r), tuple(sorted(opacities.items()))
+        if self.isolated is None or self.isolated[0] != key:
+            self.isolated = key, compose_isolated(r, opacities)
+        crop = self.isolated[1]
+        # canvas pixel -> crop pixel: canvas / zoom + view.x = photo px; / k = full-image px
+        x0, y0, _ = r.crop
+        kx = self.app.stack.size[0] / iso.image_size[0]          # photo px per full-image px
+        ky = self.app.stack.size[1] / iso.image_size[1]
+        a, e = r.scale / (view.zoom * kx), r.scale / (view.zoom * ky)
+        c, f = (view.x / kx - x0) * r.scale, (view.y / ky - y0) * r.scale
+        size, matrix = (view.w, view.h), (a, 0, c, 0, e, f)
+        resample = Image.Resampling.NEAREST if a <= 1 else Image.Resampling.BILINEAR
+        drawn = crop.transform(size, Image.Transform.AFFINE, matrix, resample=resample)
+        inside = Image.new("L", crop.size, 255).transform(size, Image.Transform.AFFINE, matrix,
+                                                           resample=Image.Resampling.NEAREST,
+                                                           fillcolor=0)
+        self.view.paste(drawn, (0, 0), inside)
 
     def show_cross(self, xy):
         for line in self.cross:
@@ -217,8 +311,11 @@ class Pane:
 
 
 class Viewer:
-    def __init__(self, root, images, layers_dir, test=False):
+    def __init__(self, root, images, layers_dir, camera_of, test=False):
         self.root, self.images, self.layers_dir, self.test = root, images, layers_dir, test
+        self.camera_of, self.cams = camera_of, {}       # image path -> Camera, loaded when needed
+        self.tile = self.origin = None          # the CityJSON, loaded at the first double-click
+        self.isolated = None                    # Isolated: only this part is drawn
         self.stack = None
         self.centre, self.zoom = None, 1.0      # shared by both views; None: fit at next draw
         self.drag_from = None
@@ -234,6 +331,17 @@ class Viewer:
         self.combo.bind("<<ComboboxSelected>>", lambda e: self.open(self.combo.current()))
         ttk.Button(bar, text=">", width=3, command=lambda: self.step(1)).pack(side="left")
         ttk.Button(bar, text="Fit", command=self.fit).pack(side="left", padx=12)
+        ttk.Label(bar, text="BuildingPart").pack(side="left")
+        self.part_var = tk.StringVar()          # read-only, but can be selected and copied
+        ttk.Entry(bar, textvariable=self.part_var, state="readonly", width=40,
+                  font=("TkFixedFont", 11)).pack(side="left", padx=4)
+        self.isolate_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Isolate part", variable=self.isolate_var, style="Toolbutton",
+                        command=self.isolate_toggled).pack(side="left", padx=4)
+        ttk.Button(bar, text="Screenshot", command=self.screenshot).pack(side="left", padx=4)
+        self.note = ttk.Label(bar, foreground="#808080")
+        self.note.pack(side="left", padx=4)
+        self.note_timer = None
         self.status = ttk.Label(bar)
         self.status.pack(side="right")
 
@@ -244,6 +352,10 @@ class Viewer:
         root.bind("<Key-f>", lambda e: self.fit())
         root.bind("<Left>", lambda e: self.key_step(e, -1))
         root.bind("<Right>", lambda e: self.key_step(e, 1))
+        root.bind("<Key-s>", lambda e: self.screenshot())
+        root.bind("<Escape>", lambda e: self.show_all())
+        root.bind("<Key-i>", lambda e: (self.isolate_var.set(not self.isolate_var.get()),
+                                        self.isolate_toggled()))
 
     # -- images and layers --------------------------------------------------
 
@@ -260,6 +372,8 @@ class Viewer:
         self.stack = LayerStack(self.layers_dir, self.images[index])
         if PHOTO in self.stack and self.stack.size != old_size:
             self.centre = None
+        if self.isolate_var.get() and self.selected():      # the same part, in this image
+            self.isolate(self.selected(), zoom=True)
         self.redraw()
         self.layers_changed()
 
@@ -300,6 +414,28 @@ class Viewer:
         return (f"{os.path.basename(image)} has no: {', '.join(missing)}\n\n"
                 f"Generate first with\n\n{command}\n\nthen tick the layer or select the image again.")
 
+    def screenshot(self):
+        """Save the right view as shown: [<part>_]<image>_<time>.png in SCREENSHOT_DIR,
+        with the BuildingPart ID when one is shown (double-clicked)."""
+        view = self.panes[1].view
+        if view is None:
+            self.root.bell()
+            self.show_note("nothing to save")
+            return
+        os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+        part = self.part_var.get()
+        prefix = f"{part}_" if part and not part.startswith("(") else ""   # not the hint
+        name = f"{prefix}_{time.strftime('%Y%m%d-%H%M%S')}.png"
+        view.save(os.path.join(SCREENSHOT_DIR, name))
+        self.show_note(f"saved {name}")
+
+    def show_note(self, text):
+        """A short grey note in the top bar that clears itself."""
+        if self.note_timer is not None:
+            self.root.after_cancel(self.note_timer)
+        self.note.config(text=text)
+        self.note_timer = self.root.after(NOTE_MS, lambda: self.note.config(text=""))
+
     # -- shared view --------------------------------------------------------
 
     def viewport(self, pane):
@@ -318,6 +454,89 @@ class Viewer:
         self.centre = None
         self.redraw()
 
+    def double_click(self, pane, event):
+        """On a building: select it (show its ID) and zoom on it; isolated too if the toggle is
+        on. Elsewhere: clear the selection, unless a part is isolated."""
+        if not self.ready():
+            return
+        if self.stack.ids is None:
+            self.part_var.set(f"(no {IDS} layer: render-overlay.py -k {IDS})")
+            return
+        view = self.viewport(pane)
+        found = self.stack.pick(view.x + event.x / self.zoom, view.y + event.y / self.zoom)
+        if found is None:
+            if not self.isolate_var.get():
+                self.part_var.set("")
+            return
+        oid, box = found
+        self.part_var.set(oid)
+        if box is not None:
+            self.zoom_to(box)
+        if self.isolate_var.get():
+            self.isolate(oid)
+
+    def selected(self):
+        """The selected (double-clicked) part ID, or None."""
+        part = self.part_var.get()
+        return part if part and not part.startswith("(") else None     # not the hint
+
+    def isolate_toggled(self):
+        """The Isolate button: isolate the selected part, or draw all buildings again."""
+        if not self.isolate_var.get():
+            self.show_all()
+        elif self.selected() is None:
+            self.isolate_var.set(False)
+            self.root.bell()
+            self.show_note("double-click a building first")
+        elif self.ready():
+            self.isolate(self.selected())
+
+    def isolate(self, oid, zoom=False):
+        """Render `oid` alone in the current image and draw only it; zoom: on it too.
+        If it isn't in this image, back to all buildings, toggle off (with a note)."""
+        if PHOTO not in self.stack:
+            return
+        if self.tile is None:
+            self.status.config(text="loading the CityJSON…")
+            self.root.update_idletasks()
+            self.tile = load_cityjson(CITYJSON)
+            self.origin = self.tile.local_origin()
+        path = self.images[self.index]
+        if path not in self.cams:
+            self.cams[path] = self.camera_of(path)
+        cam = self.cams[path]
+        self.status.config(text="rendering the part…")
+        self.root.update_idletasks()
+        r = render_part(self.tile, self.origin, cam, oid, shaded=True)
+        if isinstance(r, str):                  # not in this image: keep the selection
+            self.isolated = None
+            self.isolate_var.set(False)
+            self.show_note(r.replace("\n", " "))
+            self.redraw()
+            return
+        self.isolated = Isolated(oid, r, tuple(int(v) for v in cam.size))
+        if zoom:                                # full-image px -> photo px
+            kx, ky = self.stack.size[0] / cam.size[0], self.stack.size[1] / cam.size[1]
+            u0, v0, u1, v1 = r.box
+            self.zoom_to((u0 * kx, v0 * ky, u1 * kx, v1 * ky))
+        self.redraw()
+
+    def show_all(self):
+        """Esc / toggle off: draw the layers of all buildings again; the selection stays."""
+        self.isolate_var.set(False)
+        if self.isolated is None:
+            return
+        self.isolated = None
+        self.redraw()
+
+    def zoom_to(self, box):
+        """Centre both views on a box (photo pixels) and zoom so it fits with a margin."""
+        x0, y0, x1, y1 = box
+        margin = max(PART_MARGIN * max(x1 - x0, y1 - y0), MIN_PART_MARGIN)
+        w, h = x1 - x0 + 2 * margin, y1 - y0 + 2 * margin
+        zoom = min(min(pane.size[0] / w, pane.size[1] / h) for pane in self.panes)
+        self.move_to((x0 + x1) / 2, (y0 + y1) / 2, min(zoom, max(MAX_ZOOM, self.fit_zoom())))
+
     def redraw(self):
         """Draw both views once, when Tk has handled all waiting events."""
         if self.pending is None:
@@ -332,7 +551,12 @@ class Viewer:
             self.centre, self.zoom = (w / 2, h / 2), self.fit_zoom()
         for pane in self.panes:
             pane.draw()
-        self.status.config(text=f"zoom {self.zoom:.0%}" if self.ready() else "no photo layer")
+        if not self.ready():
+            self.status.config(text="no photo layer")
+        elif self.isolated is not None:
+            self.status.config(text=f"one part only (Esc: all) · zoom {self.zoom:.0%}")
+        else:
+            self.status.config(text=f"zoom {self.zoom:.0%}")
 
     def drag_start(self, event):
         self.drag_from = event.x, event.y
@@ -374,16 +598,6 @@ class Viewer:
                           event.y + (other.size[1] - pane.size[1]) / 2))
 
 
-def oriented_images(paths, external_dir):
-    """Images with an orientation file, whether their layers are generated or not."""
-    images = [p for p in list_images(paths)
-              if not os.path.basename(p).startswith(MICMAC_SIDE_FILES)
-              and os.path.exists(os.path.join(external_dir, f"Orientation-{os.path.basename(p)}.xml"))]
-    if not images:
-        raise SystemExit(f"no image in {paths} has an orientation file in {external_dir}")
-    return images
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -399,9 +613,15 @@ def main():
 
     root = tk.Tk()
     if args.test:
-        viewer = Viewer(root, [IMAGE], TEST_LAYERS_DIR, test=True)
+        def camera_of(path):
+            return load_camera(INTERNAL_XML, EXTERNAL_XML, image=path, name=os.path.basename(path))
+        viewer = Viewer(root, [IMAGE], TEST_LAYERS_DIR, camera_of, test=True)
     else:
-        viewer = Viewer(root, oriented_images([T1_INPUT_DIR], T1_EXTERNAL), args.layers_dir)
+        def camera_of(path):
+            name = os.path.basename(path)
+            return load_camera(T1_INTERNAL, os.path.join(T1_EXTERNAL, f"Orientation-{name}.xml"),
+                               image=path, name=name)
+        viewer = Viewer(root, oriented_images([T1_INPUT_DIR], T1_EXTERNAL), args.layers_dir, camera_of)
     root.update()                               # lay out the window before the first draw
     viewer.open(0)
     root.mainloop()
