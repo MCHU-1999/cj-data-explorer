@@ -183,3 +183,111 @@ def compose_isolated(rendered, opacities):
         if opacity and layer in rendered.layers:
             blend(out, rendered.layers[layer], layer, opacity)
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+
+
+# --------------------------------------------------------------------------
+# One part, drawn into a view (used by the viewer and the scripts)
+# --------------------------------------------------------------------------
+
+PART_MARGIN = 0.15                              # around a part, of its larger side
+MIN_PART_MARGIN = 15                            # photo pixels
+POINT_PX = 2                                    # screen pixels per point side, at zoom <= 1
+MAX_POINT_PX = 12                               # ... at most, however far zoomed in
+
+
+def part_margin(box, min_margin=MIN_PART_MARGIN):
+    """Margin around a box (x0, y0, x1, y1): PART_MARGIN of its larger side, at least min_margin."""
+    x0, y0, x1, y1 = box
+    return max(PART_MARGIN * max(x1 - x0, y1 - y0), min_margin)
+
+
+def square_around(box, min_margin=MIN_PART_MARGIN):
+    """A square around the box's centre, its side the longer axis of the box + margins."""
+    x0, y0, x1, y1 = box
+    half = max(x1 - x0, y1 - y0) / 2 + part_margin(box, min_margin)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return cx - half, cy - half, cx + half, cy + half
+
+
+def _crop_transform(rendered, image_size, photo_size, view):
+    """PIL affine transform from the view's canvas to the pixels of an isolated part's crop
+    -> (size, matrix, resample)."""
+    # canvas pixel -> crop pixel: canvas / zoom + view.x = photo px; / k = full-image px
+    x0, y0, _ = rendered.crop
+    kx = photo_size[0] / image_size[0]                       # photo px per full-image px
+    ky = photo_size[1] / image_size[1]
+    a, e = rendered.scale / (view.zoom * kx), rendered.scale / (view.zoom * ky)
+    c, f = (view.x / kx - x0) * rendered.scale, (view.y / ky - y0) * rendered.scale
+    resample = Image.Resampling.NEAREST if a <= 1 else Image.Resampling.BILINEAR
+    return (view.w, view.h), (a, 0, c, 0, e, f), resample
+
+
+def paste_isolated(image, crop, rendered, image_size, photo_size, view):
+    """Paste `crop` (compose_isolated of `rendered`: a part_render.Rendered in an image of
+    image_size full-image pixels) where it is in `view`, over `image` (PIL, in place).
+    photo_size: size of the photo layer, whose pixels `view` is in."""
+    size, matrix, resample = _crop_transform(rendered, image_size, photo_size, view)
+    drawn = crop.transform(size, Image.Transform.AFFINE, matrix, resample=resample)
+    inside = Image.new("L", crop.size, 255).transform(size, Image.Transform.AFFINE, matrix,
+                                                       resample=Image.Resampling.NEAREST,
+                                                       fillcolor=0)
+    image.paste(drawn, (0, 0), inside)
+
+
+def paste_isolated_layers(image, rendered, opacities, image_size, photo_size, view):
+    """Like paste_isolated, but only the part's layers {layer: opacity 0-1}, without its photo:
+    e.g. its edges over something else. SHADE is ignored. `image`: PIL RGB, in place."""
+    h, w = rendered.photo.shape[:2]
+    premult, alpha = np.zeros((h, w, 3), np.float32), np.zeros((h, w), np.float32)
+    for layer in LAYERS:
+        opacity = opacities.get(layer, 0)
+        if opacity and layer != SHADE and layer in rendered.layers:
+            pixels = rendered.layers[layer]
+            a = pixels[..., 3] * (opacity / 255)
+            premult = premult * (1 - a[..., None]) + pixels[..., :3] * opacity
+            alpha = alpha * (1 - a) + a
+    size, matrix, resample = _crop_transform(rendered, image_size, photo_size, view)
+
+    def warp(array):                            # premultiplied: resample, then divide
+        return np.asarray(Image.fromarray(np.clip(array, 0, 255).astype(np.uint8)).transform(
+            size, Image.Transform.AFFINE, matrix, resample=resample, fillcolor=0), np.float32)
+    colour, mask = warp(premult), warp(alpha * 255)
+    colour = colour * 255 / np.maximum(mask, 1)[..., None]
+    image.paste(Image.fromarray(np.clip(colour, 0, 255).astype(np.uint8)), (0, 0),
+                Image.fromarray(mask.astype(np.uint8)))
+
+
+def point_px(zoom):
+    """Side of a point's square in screen pixels: POINT_PX up to zoom 1, then growing with the
+    square root of the zoom (x2 per x4 zoom), at most MAX_POINT_PX."""
+    return int(np.clip(round(POINT_PX * np.sqrt(max(zoom, 1))), POINT_PX, MAX_POINT_PX))
+
+
+def draw_points(image, u, v, colours, view, opacity):
+    """Points at photo pixels u, v (far to near) with colours (n, 3) uint8 over `image` (PIL)
+    -> new PIL image. Squares of point_px(zoom), centred on the points; the nearest point wins
+    a pixel."""
+    if opacity == 0 or len(u) == 0:
+        return image
+    size = point_px(view.zoom)
+    lo = size // 2                              # square: from -lo to size - lo - 1 around a point
+    x = np.floor((u - view.x) * view.zoom).astype(np.int64)
+    y = np.floor((v - view.y) * view.zoom).astype(np.int64)
+    keep = (x > lo - size) & (x < view.w + lo) & (y > lo - size) & (y < view.h + lo)
+    x, y, colours = x[keep], y[keep], colours[keep]
+    # per pixel, the index (far to near order) of the nearest point covering it; -1: none.
+    # One pass per offset in the square; within a pass the last write (highest index) wins.
+    nearest = np.full(view.h * view.w, -1, np.int64)
+    rank = np.arange(len(x))
+    for dy in range(-lo, size - lo):
+        for dx in range(-lo, size - lo):
+            xs, ys = x + dx, y + dy
+            inside = (xs >= 0) & (xs < view.w) & (ys >= 0) & (ys < view.h)
+            flat = ys[inside] * view.w + xs[inside]
+            nearest[flat] = np.maximum(nearest[flat], rank[inside])
+    nearest = nearest.reshape(view.h, view.w)
+    hit = nearest >= 0
+    drawn = colours[nearest[hit]]
+    out = np.asarray(image).astype(np.float32)
+    out[hit] = out[hit] * (1 - opacity) + drawn * opacity
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))

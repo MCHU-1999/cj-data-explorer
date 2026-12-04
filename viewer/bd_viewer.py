@@ -27,27 +27,24 @@ import tkinter as tk
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
-import numpy as np
-from PIL import Image, ImageTk
+from PIL import ImageTk
 
 from camera import load_camera, oriented_images
 from cj_measure import load_cityjson
 from config import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PC_COPC,
                     PHOTO, SHADE, SURFACES, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL,
                     TEST_LAYERS_DIR, TEST_T1_DIR)
-from .layers import BACKGROUND, LayerStack, Viewport, building_attributes, compose_isolated
+from .layers import (BACKGROUND, MIN_PART_MARGIN, LayerStack, Viewport, building_attributes,
+                     compose_isolated, draw_points, paste_isolated, part_margin, square_around)
 from .part_render import render_part
-from .point_cloud import class_colours, cloud_info, height_colours, load_region
+from .point_cloud import cloud_info, load_region, project_cloud
 
 MAX_ZOOM = 16                                   # screen pixels per photo pixel
 WHEEL_STEP = 1.25
 DEFAULT_LAYERS = (("footprint", SHADE), (SURFACES, SHADE, "edges"))    # ticked at start: left, right
 DEFAULT_OPACITY = {SURFACES: 45, "footprint": 100, "edges": 100}    # %
-PART_MARGIN = 0.15                              # around a double-clicked part, of its larger side
-MIN_PART_MARGIN = 15                            # photo pixels
 POINTS = "points"                               # the point cloud row of each view
 POINT_COLOURING = ("class", "height")           # left, right view
-POINT_PX = 2                                    # screen pixels per point side
 BUILDING_ATTRIBUTES = ("construction_legere", "origine_du_batiment", "rf_pointcloud_unusable")
 SCREENSHOT_DIR = os.path.expanduser("~/Pictures/bd-viewer-screenshots")
 NOTE_MS = 4000                                  # how long the "saved" note stays
@@ -63,19 +60,6 @@ class Isolated:
     oid: str
     rendered: object                # part_render.Rendered
     image_size: tuple               # full image (w, h): the units of rendered.crop / .box
-
-
-@dataclass
-class Cloud:
-    """Point cloud of the selected part, projected into the current image, far to near."""
-    oid: str
-    u: np.ndarray                   # photo pixels
-    v: np.ndarray
-    colours: dict                   # colouring ("class" / "height") -> (n, 3) uint8
-    thinned: bool                   # read at a coarser COPC level (too many points)
-
-    def __len__(self):
-        return len(self.u)
 
 
 # --------------------------------------------------------------------------
@@ -173,50 +157,18 @@ class Pane:
         self.canvas.itemconfig(self.item, image=self.photo)
 
     def draw_points(self, view, opacity):
-        """The loaded points over the view: POINT_PX squares; the nearest point wins a pixel."""
+        """The loaded points over the view, in this view's colouring."""
         cloud = self.app.cloud
-        if opacity == 0 or len(cloud) == 0:
-            return
-        x = np.floor((cloud.u - view.x) * view.zoom).astype(np.int64)
-        y = np.floor((cloud.v - view.y) * view.zoom).astype(np.int64)
-        keep = (x > -POINT_PX) & (x < view.w) & (y > -POINT_PX) & (y < view.h)
-        x, y, colours = x[keep], y[keep], cloud.colours[self.colouring][keep]
-        # every pixel of every square, point by point (far to near): the last write wins
-        d = np.arange(POINT_PX)
-        xs = (x[:, None, None] + d[None, None, :]).repeat(POINT_PX, axis=1).ravel()
-        ys = (y[:, None, None] + d[None, :, None]).repeat(POINT_PX, axis=2).ravel()
-        rgb = np.repeat(colours, POINT_PX * POINT_PX, axis=0)
-        inside = (xs >= 0) & (xs < view.w) & (ys >= 0) & (ys < view.h)
-        xs, ys, rgb = xs[inside], ys[inside], rgb[inside]
-        drawn = np.zeros((view.h, view.w, 3), np.uint8)
-        hit = np.zeros((view.h, view.w), bool)
-        drawn[ys, xs] = rgb
-        hit[ys, xs] = True
-        out = np.asarray(self.view).astype(np.float32)
-        out[hit] = out[hit] * (1 - opacity) + drawn[hit] * opacity
-        self.view = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+        self.view = draw_points(self.view, cloud.u, cloud.v, cloud.colours[self.colouring], view, opacity)
 
     def paste_isolated(self, view, opacities):
         """Draw the isolated part's crop (full-resolution photo + its layers) where it is."""
         iso = self.app.isolated
-        r = iso.rendered
-        key = id(r), tuple(sorted(opacities.items()))
+        key = id(iso.rendered), tuple(sorted(opacities.items()))
         if self.isolated is None or self.isolated[0] != key:
-            self.isolated = key, compose_isolated(r, opacities)
-        crop = self.isolated[1]
-        # canvas pixel -> crop pixel: canvas / zoom + view.x = photo px; / k = full-image px
-        x0, y0, _ = r.crop
-        kx = self.app.stack.size[0] / iso.image_size[0]          # photo px per full-image px
-        ky = self.app.stack.size[1] / iso.image_size[1]
-        a, e = r.scale / (view.zoom * kx), r.scale / (view.zoom * ky)
-        c, f = (view.x / kx - x0) * r.scale, (view.y / ky - y0) * r.scale
-        size, matrix = (view.w, view.h), (a, 0, c, 0, e, f)
-        resample = Image.Resampling.NEAREST if a <= 1 else Image.Resampling.BILINEAR
-        drawn = crop.transform(size, Image.Transform.AFFINE, matrix, resample=resample)
-        inside = Image.new("L", crop.size, 255).transform(size, Image.Transform.AFFINE, matrix,
-                                                           resample=Image.Resampling.NEAREST,
-                                                           fillcolor=0)
-        self.view.paste(drawn, (0, 0), inside)
+            self.isolated = key, compose_isolated(iso.rendered, opacities)
+        paste_isolated(self.view, self.isolated[1], iso.rendered, iso.image_size,
+                       self.app.stack.size, view)
 
     def show_cross(self, xy):
         for line in self.cross:
@@ -235,7 +187,7 @@ class Viewer:
         self.attributes = None                  # building_attributes(), read at the first selection
         self.isolated = None                    # Isolated: only this part is drawn
         self.cloud_meta = None                  # point_cloud.CloudInfo, read when first needed
-        self.cloud = None                       # Cloud: the loaded points
+        self.cloud = None                       # point_cloud.Cloud: the loaded points
         self.stack = None
         self.centre, self.zoom = None, 1.0      # shared by both views; None: fit at next draw
         self.drag_from = None
@@ -551,14 +503,9 @@ class Viewer:
         if box is None:
             self.cloud_off(f"{oid} is not in {self.names[self.index]}")
             return
-        # the margin of zoom_to, in full-image pixels
+        # a square around it, with the margin of zoom_to, in full-image pixels
         k = self.stack.size[0] / info["size"][0]           # photo px per full-image px
-        u0, v0, u1, v1 = box
-        margin = max(PART_MARGIN * max(u1 - u0, v1 - v0), MIN_PART_MARGIN / k)
-        # a square around the box's centre, its side the longer axis of the box + margins
-        half = max(u1 - u0, v1 - v0) / 2 + margin
-        cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
-        box = cu - half, cv - half, cu + half, cv + half
+        box = square_around(box, MIN_PART_MARGIN / k)
 
         self.status.config(text="loading the point cloud…")
         self.root.update_idletasks()
@@ -569,15 +516,8 @@ class Viewer:
         if points is None:
             self.cloud_off(f"no point cloud here ({os.path.basename(PC_COPC)} covers 1 tile)")
             return
-        uv, depth = cam.project(points.xyz)
-        order = np.argsort(-depth)              # far to near: the nearest is drawn last
-        kx, ky = self.stack.size[0] / cam.size[0], self.stack.size[1] / cam.size[1]
-        colours = {"class": class_colours(points.classification),
-                   "height": height_colours(points.xyz[:, 2], self.cloud_meta.bounds[2],
-                                            self.cloud_meta.bounds[5])}     # whole-tile z range
-        self.cloud = Cloud(oid, uv[order, 0] * kx, uv[order, 1] * ky,
-                           {name: c[order] for name, c in colours.items()},
-                           points.resolution is not None)
+        z_range = self.cloud_meta.bounds[2], self.cloud_meta.bounds[5]     # whole-tile z range
+        self.cloud = project_cloud(oid, points, cam, self.stack.size, z_range)
         n = len(self.cloud)
         self.show_note(f"{n:,} point{'s' if n != 1 else ''}" + (" (thinned)" if self.cloud.thinned else ""))
         self.redraw()
@@ -593,7 +533,7 @@ class Viewer:
     def zoom_to(self, box):
         """Centre both views on a box (photo pixels) and zoom so it fits with a margin."""
         x0, y0, x1, y1 = box
-        margin = max(PART_MARGIN * max(x1 - x0, y1 - y0), MIN_PART_MARGIN)
+        margin = part_margin(box)
         w, h = x1 - x0 + 2 * margin, y1 - y0 + 2 * margin
         zoom = min(min(pane.size[0] / w, pane.size[1] / h) for pane in self.panes)
         self.move_to((x0 + x1) / 2, (y0 + y1) / 2, min(zoom, max(MAX_ZOOM, self.fit_zoom())))

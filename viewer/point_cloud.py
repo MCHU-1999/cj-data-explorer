@@ -100,3 +100,28 @@ def height_colours(z, lo, hi):
     i = np.minimum(t.astype(int), len(HEIGHT_STOPS) - 2)
     f = (t - i)[:, None]
     return np.rint(HEIGHT_STOPS[i] * (1 - f) + HEIGHT_STOPS[i + 1] * f).astype(np.uint8)
+
+
+@dataclass
+class Cloud:
+    """Points of one part, projected into an image (photo-layer pixels), far to near."""
+    oid: str
+    u: np.ndarray                   # photo pixels
+    v: np.ndarray
+    colours: dict                   # colouring ("class" / "height") -> (n, 3) uint8
+    thinned: bool                   # read at a coarser COPC level (too many points)
+
+    def __len__(self):
+        return len(self.u)
+
+
+def project_cloud(oid, points, cam, photo_size, z_range):
+    """Points -> Cloud: projected with `cam`, scaled to a photo layer of photo_size, sorted far
+    to near, coloured by class and by height over z_range (lo, hi)."""
+    uv, depth = cam.project(points.xyz)
+    order = np.argsort(-depth)                  # far to near: the nearest is drawn last
+    kx, ky = photo_size[0] / cam.size[0], photo_size[1] / cam.size[1]
+    colours = {"class": class_colours(points.classification),
+               "height": height_colours(points.xyz[:, 2], *z_range)}
+    return Cloud(oid, uv[order, 0] * kx, uv[order, 1] * ky,
+                 {name: c[order] for name, c in colours.items()}, points.resolution is not None)
