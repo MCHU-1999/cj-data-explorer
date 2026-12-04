@@ -11,10 +11,10 @@ import os
 
 import numpy as np
 
-from camera import (CENTRE_CSV, CITYJSON, EXTERNAL_XML, FOOTPRINT_CSV, IMAGE, INTERNAL_XML,
-                    T1_EXTERNAL, T1_INTERNAL, T1_OUTPUT_DIR, TEST_T1_DIR, expand_externals,
-                    image_name, load_external_param, load_internal_param, pixels_to_ground,
-                    world_to_pixels)
+from camera import (expand_externals, image_name, load_external_param, load_internal_param,
+                    pixels_to_ground, world_to_pixels)
+from config import (CENTRE_CSV, CITYJSON, EXTERNAL_XML, FOOTPRINT_CSV, IMAGE, INTERNAL_XML,
+                    T1_EXTERNAL, T1_INTERNAL, T1_OUTPUT_DIR, TEST_T1_DIR)
 from cj_measure import load_cityjson
 
 

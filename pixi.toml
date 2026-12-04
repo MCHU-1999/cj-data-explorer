@@ -9,6 +9,7 @@ version = "0.1.0"
 configure = { cmd = "cmake -S plane-detect -B plane-detect/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$CONDA_PREFIX -DCMAKE_EXPORT_COMPILE_COMMANDS=ON" }
 build     = { cmd = "cmake --build plane-detect/build", depends-on = ["configure"] }
 detect    = { cmd = "./plane-detect/build/plane_detect", depends-on = ["build"] }
+viewer    = { cmd = "python -m viewer.bd_viewer" }
 
 [dependencies]
 cmake = ">=4.5.0,<5"

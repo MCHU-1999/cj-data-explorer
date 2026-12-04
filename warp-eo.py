@@ -15,9 +15,9 @@ import os
 import numpy as np
 from osgeo import gdal
 
-from camera import (CITYJSON, EXTERNAL_XML, IMAGE, INTERNAL_XML, T1_EXTERNAL, T1_INPUT_DIR,
-                    T1_INTERNAL, T1_OUTPUT_DIR, TEST_T1_DIR, list_images, load_external_param,
-                    load_internal_param, pixels_to_ground)
+from camera import list_images, load_external_param, load_internal_param, pixels_to_ground
+from config import (CITYJSON, EXTERNAL_XML, IMAGE, INTERNAL_XML, T1_EXTERNAL, T1_INPUT_DIR,
+                    T1_INTERNAL, T1_OUTPUT_DIR, TEST_T1_DIR)
 from footprint import median_ground
 
 gdal.UseExceptions()

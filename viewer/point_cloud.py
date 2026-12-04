@@ -1,6 +1,6 @@
 """
 The LiDAR point cloud (COPC) around what an oriented image shows: read only the region that can
-project into a box of the image, and colour the points. Used by bd-viewer.py.
+project into a box of the image, and colour the points. Used by bd_viewer.py.
 
 The cloud is in Lambert-93 with altitudes (NGF), like the CityJSON and the cameras (camera.py
 converts the camera heights with the geoid), so no height conversion is needed.

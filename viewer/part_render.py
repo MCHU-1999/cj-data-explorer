@@ -1,9 +1,9 @@
 """
 Render one BuildingPart on demand from the camera of one oriented image (MicMac), cropped to a
 square around it, at the full resolution of the image. The part is rendered alone (x-ray:
-neighbours never hide it). Used by bd-viewer-seq.py and bd-viewer.py.
+neighbours never hide it). Used by bd_viewer.py.
 
-Same layers and colours as render-overlay.py: surfaces, shaded (optional), footprint, edges;
+Same layers and colours as render-overlay.py: surfaces, shaded, footprint, edges;
 premultiplied RGBA.
 """
 import importlib
@@ -42,9 +42,8 @@ class Rendered:
     seconds: float
 
 
-def render_part(tile, origin, cam, pid, shaded=False):
-    """Rendered, or a message (str) when the part can't be shown in this image.
-    shaded: also render the "shaded" layer (white, brightness from the surface orientation)."""
+def render_part(tile, origin, cam, pid):
+    """Rendered, or a message (str) when the part can't be shown in this image."""
     start = time.perf_counter()
     part = tile.objects[pid]
     surfs = part.surfaces(LOD)
@@ -87,9 +86,8 @@ def render_part(tile, origin, cam, pid, shaded=False):
         layers["surfaces"] = overlay.rgba(rgb, (d > 0).astype(np.float32))
         edge = overlay.surface_edges(mesh(COLOURS, by_id=True), crop, origin, scale)
         layers["edges"] = overlay.rgba((255, 255, 255), edge.astype(np.float32))
-        if shaded:
-            rgb, d = draw(mesh(overlay.SHADED_COLOURS, shade=True))
-            layers["shaded"] = overlay.rgba(rgb, (d > 0).astype(np.float32))
+        rgb, d = draw(mesh(overlay.SHADED_COLOURS, shade=True))
+        layers["shaded"] = overlay.rgba(rgb, (d > 0).astype(np.float32))
     colours = overlay.FOOTPRINT_COLOUR
     if (m := mesh(colours)) is not None:
         _, d = draw(m)

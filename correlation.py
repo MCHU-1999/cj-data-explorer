@@ -34,8 +34,8 @@ from rasterio.transform import Affine
 from rasterio.windows import Window
 from scipy.ndimage import map_coordinates
 
-from camera import CITYJSON, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, T1_OUTPUT_DIR, \
-    list_images, load_cameras
+from camera import list_images, load_cameras
+from config import CITYJSON, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, T1_OUTPUT_DIR
 from cj_measure import (Raster, cityjson_to_dsm, grid_like, load_cityjson, load_dsm,
                         roof_facets)
 from render import building_mesh, depth_map, heightfield_mesh

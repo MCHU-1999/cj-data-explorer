@@ -1,11 +1,12 @@
-#!/usr/bin/env python3
 """
 Two synchronised views of one oriented image, each with its own layers and opacities.
 The layers of all buildings are generated beforehand by render-overlay.py.
+Run from the repo root: pixi run viewer [--test] [-l LAYERS_DIR]
 
   drag            pan                       f                  fit the whole image
   wheel           zoom at the cursor        left / right       previous / next image
-  double-click    on a building: select it (show its BuildingPart ID) and zoom on it
+  double-click    on a building: select it (show its BuildingPart ID) and zoom on it; the line
+                  under the top bar shows attributes of its parent Building (BUILDING_ATTRIBUTES)
   ID box + Enter  type a BuildingPart ID (or a unique piece of one): select and zoom on it in
                   this image; a message if no part matches or it isn't in this image
   i / Isolate     toggle: draw the layers of the selected part only (rendered on demand,
@@ -19,36 +20,27 @@ The cross marks where the cursor of the other view is. Double-click needs the id
 (render-overlay.py -k ids). Changing image keeps the part (and reloads its points).
 """
 import argparse
-import json
 import os
 import shlex
 import time
 import tkinter as tk
-import warnings
-from collections import OrderedDict
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
 import numpy as np
-import rasterio
 from PIL import Image, ImageTk
-from rasterio.enums import Resampling
-from rasterio.errors import NotGeoreferencedWarning
-from rasterio.windows import Window
 
-from camera import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PC_COPC,
-                    PHOTO, SHADE, SURFACES, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, TEST_LAYERS_DIR,
-                    TEST_T1_DIR, ids_info_path, layer_path, load_camera, oriented_images)
+from camera import load_camera, oriented_images
 from cj_measure import load_cityjson
-from part_render import render_part
-from point_cloud import class_colours, cloud_info, height_colours, load_region
+from config import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PC_COPC,
+                    PHOTO, SHADE, SURFACES, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL,
+                    TEST_LAYERS_DIR, TEST_T1_DIR)
+from .layers import BACKGROUND, LayerStack, Viewport, building_attributes, compose_isolated
+from .part_render import render_part
+from .point_cloud import class_colours, cloud_info, height_colours, load_region
 
-warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)   # raw image: no georef
-
-BACKGROUND = 40                                 # grey outside the image
 MAX_ZOOM = 16                                   # screen pixels per photo pixel
 WHEEL_STEP = 1.25
-CACHE_WINDOWS = 24                              # layer windows kept in memory
 DEFAULT_LAYERS = (("footprint", SHADE), (SURFACES, SHADE, "edges"))    # ticked at start: left, right
 DEFAULT_OPACITY = {SURFACES: 45, "footprint": 100, "edges": 100}    # %
 PART_MARGIN = 0.15                              # around a double-clicked part, of its larger side
@@ -56,23 +48,14 @@ MIN_PART_MARGIN = 15                            # photo pixels
 POINTS = "points"                               # the point cloud row of each view
 POINT_COLOURING = ("class", "height")           # left, right view
 POINT_PX = 2                                    # screen pixels per point side
+BUILDING_ATTRIBUTES = ("construction_legere", "origine_du_batiment", "rf_pointcloud_unusable")
 SCREENSHOT_DIR = os.path.expanduser("~/Pictures/bd-viewer-screenshots")
 NOTE_MS = 4000                                  # how long the "saved" note stays
 
 
 # --------------------------------------------------------------------------
-# Reading and blending
+# Viewer state
 # --------------------------------------------------------------------------
-
-def blend(out, pixels, layer, opacity):
-    """Blend one layer (premultiplied RGBA) over `out` (RGB float32), in place.
-    SHADE multiplies what is below it, at full strength whatever the surfaces' opacity."""
-    if layer == SHADE:                          # 1 outside the buildings
-        out *= (255 - pixels[..., 3:] + pixels[..., :3]) / 255
-    else:
-        out *= 1 - pixels[..., 3:] * (opacity / 255)
-        out += pixels[..., :3] * opacity
-
 
 @dataclass
 class Isolated:
@@ -93,146 +76,6 @@ class Cloud:
 
     def __len__(self):
         return len(self.u)
-
-
-@dataclass(frozen=True)
-class Viewport:
-    """The part of the image on screen. Image coordinates are pixels of the photo layer."""
-    x: float                        # image position of the canvas' top left corner
-    y: float
-    zoom: float                     # screen pixels per photo pixel
-    w: int                          # canvas size
-    h: int
-
-
-class LayerStack:
-    """The layer files of one image."""
-
-    def __init__(self, layers_dir, image):
-        self.image = image
-        self.layers_dir, self.files = layers_dir, {}
-        self.ids = self.ids_info = None         # the IDS layer, not drawn
-        self.cache = OrderedDict()
-        self.find_files()
-
-    def find_files(self):
-        """Open the layers that exist by now and aren't open yet."""
-        for layer in (PHOTO, *LAYERS):
-            path = layer_path(self.layers_dir, self.image, layer)
-            if layer not in self.files and os.path.exists(path):
-                self.files[layer] = rasterio.open(path)
-        path, info = layer_path(self.layers_dir, self.image, IDS), ids_info_path(self.layers_dir, self.image)
-        if self.ids is None and os.path.exists(path) and os.path.exists(info):
-            with open(info) as fh:
-                self.ids_info = json.load(fh)
-            self.ids = rasterio.open(path)
-
-    def pick(self, x, y):
-        """The object at photo pixel x, y -> (object ID, its box (x0, y0, x1, y1) in photo
-        pixels or None); None if there is no object there."""
-        src = self.ids
-        col, row = int(x * src.width / self.size[0]), int(y * src.height / self.size[1])
-        if not (0 <= col < src.width and 0 <= row < src.height):
-            return None
-        number = int(src.read(1, window=Window(col, row, 1, 1))[0, 0])
-        if number == 0:
-            return None
-        return self.ids_info["objects"][number - 1], self.box(number)
-
-    def box(self, number):
-        """Box (x0, y0, x1, y1) in photo pixels of object `number` (1-based), None if it isn't
-        in this image."""
-        info = self.ids_info
-        box = info["boxes"][number - 1]
-        if box is None:
-            return None
-        sx, sy = self.size[0] / info["size"][0], self.size[1] / info["size"][1]   # full -> photo px
-        return box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy
-
-    def find(self, text):
-        """Object IDs matching `text`: the exact ID, else the IDs containing it."""
-        objects = self.ids_info["objects"]
-        if text in objects:
-            return [text]
-        return [oid for oid in objects if text in oid]
-
-    def __contains__(self, layer):
-        return layer in self.files
-
-    @property
-    def size(self):
-        return self.files[PHOTO].width, self.files[PHOTO].height
-
-    def close(self):
-        for src in self.files.values():
-            src.close()
-        if self.ids is not None:
-            self.ids.close()
-
-    def window(self, layer, view):
-        """The layer resampled to the viewport -> (pixels (h, w, bands) float32, x, y), where
-        x, y is its position on the canvas; None if the layer is out of sight."""
-        key = layer, view
-        if key not in self.cache:
-            self.cache[key] = self._read(layer, view)
-            if len(self.cache) > CACHE_WINDOWS:
-                self.cache.popitem(last=False)
-        self.cache.move_to_end(key)
-        return self.cache[key]
-
-    def _read(self, layer, view):
-        src = self.files[layer]
-        # layers may be rendered at another --scale than the photo: screen pixels per layer pixel
-        sx = view.zoom * self.size[0] / src.width
-        sy = view.zoom * self.size[1] / src.height
-        # canvas position of the layer's top left corner
-        left, top = -view.x * view.zoom, -view.y * view.zoom
-        # whole layer pixels covering the canvas
-        c0, r0 = max(int(-left // sx), 0), max(int(-top // sy), 0)
-        c1 = min(int(np.ceil((view.w - left) / sx)), src.width)
-        r1 = min(int(np.ceil((view.h - top) / sy)), src.height)
-        if c1 <= c0 or r1 <= r0:
-            return None
-        # where they go on the canvas
-        x0, y0 = round(left + c0 * sx), round(top + r0 * sy)
-        x1, y1 = round(left + c1 * sx), round(top + r1 * sy)
-        shape = max(y1 - y0, 1), max(x1 - x0, 1)
-        resampling = Resampling.nearest if sx >= 1 else Resampling.bilinear
-        pixels = src.read(window=Window(c0, r0, c1 - c0, r1 - r0),
-                          out_shape=(src.count, *shape), resampling=resampling)
-        # cut what sticks out of the canvas
-        pixels = pixels[:, max(-y0, 0):view.h - y0, max(-x0, 0):view.w - x0]
-        return np.moveaxis(pixels, 0, -1).astype(np.float32), max(x0, 0), max(y0, 0)
-
-    def compose(self, view, opacities):
-        """Photo with the layers {layer: opacity 0-1} blended over it -> PIL image.
-        SHADE multiplies what is below it, at full strength whatever the surfaces' opacity."""
-        out = np.full((view.h, view.w, 3), BACKGROUND, np.float32)
-        for layer in (PHOTO, *LAYERS):
-            opacity = 1 if layer == PHOTO else opacities.get(layer, 0)
-            if opacity == 0 or layer not in self:
-                continue
-            found = self.window(layer, view)
-            if found is None:
-                continue
-            pixels, x, y = found
-            h, w = pixels.shape[:2]
-            part = out[y:y + h, x:x + w]
-            if layer == PHOTO:
-                part[:] = pixels
-            else:
-                blend(part, pixels, layer, opacity)
-        return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
-
-
-def compose_isolated(rendered, opacities):
-    """The crop of an isolated part: its full-resolution photo with its layers -> PIL image."""
-    out = rendered.photo.copy()
-    for layer in LAYERS:
-        opacity = opacities.get(layer, 0)
-        if opacity and layer in rendered.layers:
-            blend(out, rendered.layers[layer], layer, opacity)
-    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
 
 
 # --------------------------------------------------------------------------
@@ -389,6 +232,7 @@ class Viewer:
         self.root, self.images, self.layers_dir, self.test = root, images, layers_dir, test
         self.camera_of, self.cams = camera_of, {}       # image path -> Camera, loaded when needed
         self.tile = self.origin = None          # the CityJSON, loaded at the first double-click
+        self.attributes = None                  # building_attributes(), read at the first selection
         self.isolated = None                    # Isolated: only this part is drawn
         self.cloud_meta = None                  # point_cloud.CloudInfo, read when first needed
         self.cloud = None                       # Cloud: the loaded points
@@ -398,8 +242,12 @@ class Viewer:
         self.pending = None
         root.title("Layer viewer")
 
-        bar = ttk.Frame(root, padding=6)
-        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        top = ttk.Frame(root)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew")
+        bar = ttk.Frame(top, padding=6)
+        bar.pack(fill="x")
+        self.info = ttk.Label(top, font=("TkFixedFont", 10))     # the selected part's Building
+        self.info.pack(fill="x", padx=8, pady=(0, 4))
         ttk.Button(bar, text="<", width=3, command=lambda: self.step(-1)).pack(side="left")
         self.names = [os.path.basename(p) for p in images]
         self.combo = ttk.Combobox(bar, values=self.names, state="readonly", width=36)
@@ -606,6 +454,21 @@ class Viewer:
     def select(self, oid):
         self.part = oid
         self.part_var.set(oid or "")
+        self.show_building(oid)
+
+    def show_building(self, oid):
+        """The BUILDING_ATTRIBUTES of the part's Building, on the line under the top bar."""
+        if oid is None:
+            self.info.config(text="")
+            return
+        if self.attributes is None:
+            self.attributes = building_attributes(CITYJSON, BUILDING_ATTRIBUTES)
+        if oid not in self.attributes:
+            self.info.config(text=f"{oid}: not in {os.path.basename(CITYJSON)}")
+            return
+        bid, values = self.attributes[oid]
+        shown = "   ".join(f"{k}: {values.get(k, '—')}" for k in BUILDING_ATTRIBUTES)
+        self.info.config(text=f"Building {bid}   {shown}")
 
     def selected(self):
         """The selected part ID (double-clicked or found by ID), or None."""
@@ -635,7 +498,7 @@ class Viewer:
         cam = self.camera()
         self.status.config(text="rendering the part…")
         self.root.update_idletasks()
-        r = render_part(self.tile, self.origin, cam, oid, shaded=True)
+        r = render_part(self.tile, self.origin, cam, oid)
         if isinstance(r, str):                  # not in this image: keep the selection
             self.isolated = None
             self.isolate_var.set(False)
@@ -692,7 +555,10 @@ class Viewer:
         k = self.stack.size[0] / info["size"][0]           # photo px per full-image px
         u0, v0, u1, v1 = box
         margin = max(PART_MARGIN * max(u1 - u0, v1 - v0), MIN_PART_MARGIN / k)
-        box = u0 - margin, v0 - margin, u1 + margin, v1 + margin
+        # a square around the box's centre, its side the longer axis of the box + margins
+        half = max(u1 - u0, v1 - v0) / 2 + margin
+        cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
+        box = cu - half, cv - half, cu + half, cv + half
 
         self.status.config(text="loading the point cloud…")
         self.root.update_idletasks()

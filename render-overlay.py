@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Render the LoD2.2 CityJSON buildings from the cameras of oriented images (MicMac), to check
-how well model and images line up. Writes the layers shown by viewer.py (-k, default: all)
+how well model and images line up. Writes the layers shown by viewer/bd_viewer.py (-k, default: all)
 -> <layers-dir>/<name>/<kind>.tif
 
   photo     the image itself, downsampled to the render size
@@ -30,9 +30,10 @@ import rasterio
 from rasterio.enums import Resampling
 from rasterio.errors import NotGeoreferencedWarning
 
-from camera import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PHOTO,
+from camera import list_images, load_camera, load_cameras
+from config import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PHOTO,
                     T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, TEST_LAYERS_DIR, TEST_T1_DIR,
-                    ids_info_path, layer_path, list_images, load_camera, load_cameras)
+                    ids_info_path, layer_path)
 from cj_measure import load_cityjson
 from render import COLOURS, building_mesh, render
 
