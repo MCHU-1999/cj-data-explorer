@@ -22,6 +22,7 @@ T0_DIR = "data_t0"
 GEOID_URL = "https://cdn.proj.org/fr_ign_RAF20.tif"
 GEOID_GRID = f"{T0_DIR}/fr_ign_RAF20.tif"
 CITYJSON = f"{T0_DIR}/toulouse.city.json"
+PC_COPC = f"{T0_DIR}/PC.copc.laz"                 # LiDAR point cloud, altitude (NGF)
 
 # Default t = T1 inputs and outputs
 T1_INPUT_DIR = "/home/MCHu/Documents/projects/Toulouse_EO"

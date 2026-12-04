@@ -8,9 +8,13 @@ The layers of all buildings are generated beforehand by render-overlay.py.
   double-click    on a building: select it (show its BuildingPart ID) and zoom on it
   i / Isolate     toggle: draw the layers of the selected part only (rendered on demand,
                   x-ray), following the selection; Esc: off, back to all buildings
+  c / Point cloud toggle: load the LiDAR points (data_t0/PC.copc.laz) around the selected part,
+                  projected with the same camera; follows the selection. Drawn in both views
+                  ("points" row), coloured by class on the left, by height on the right (over the
+                  min..max z of the whole cloud, from its header)
   s               screenshot of the right view, as shown -> ~/Pictures/bd-viewer-screenshots/
 The cross marks where the cursor of the other view is. Double-click needs the ids layer
-(render-overlay.py -k ids). Changing image keeps the part.
+(render-overlay.py -k ids). Changing image keeps the part (and reloads its points).
 """
 import argparse
 import json
@@ -30,11 +34,12 @@ from rasterio.enums import Resampling
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.windows import Window
 
-from camera import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PHOTO,
-                    SHADE, SURFACES, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, TEST_LAYERS_DIR,
+from camera import (CITYJSON, EXTERNAL_XML, IDS, IMAGE, INTERNAL_XML, LAYERS, LAYERS_DIR, PC_COPC,
+                    PHOTO, SHADE, SURFACES, T1_EXTERNAL, T1_INPUT_DIR, T1_INTERNAL, TEST_LAYERS_DIR,
                     TEST_T1_DIR, ids_info_path, layer_path, load_camera, oriented_images)
 from cj_measure import load_cityjson
 from part_render import render_part
+from point_cloud import class_colours, cloud_info, height_colours, load_region
 
 warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)   # raw image: no georef
 
@@ -46,6 +51,9 @@ DEFAULT_LAYERS = (("footprint", SHADE), (SURFACES, SHADE, "edges"))    # ticked 
 DEFAULT_OPACITY = {SURFACES: 45, "footprint": 100, "edges": 100}    # %
 PART_MARGIN = 0.15                              # around a double-clicked part, of its larger side
 MIN_PART_MARGIN = 15                            # photo pixels
+POINTS = "points"                               # the point cloud row of each view
+POINT_COLOURING = ("class", "height")           # left, right view
+POINT_PX = 2                                    # screen pixels per point side
 SCREENSHOT_DIR = os.path.expanduser("~/Pictures/bd-viewer-screenshots")
 NOTE_MS = 4000                                  # how long the "saved" note stays
 
@@ -70,6 +78,19 @@ class Isolated:
     oid: str
     rendered: object                # part_render.Rendered
     image_size: tuple               # full image (w, h): the units of rendered.crop / .box
+
+
+@dataclass
+class Cloud:
+    """Point cloud of the selected part, projected into the current image, far to near."""
+    oid: str
+    u: np.ndarray                   # photo pixels
+    v: np.ndarray
+    colours: dict                   # colouring ("class" / "height") -> (n, 3) uint8
+    thinned: bool                   # read at a coarser COPC level (too many points)
+
+    def __len__(self):
+        return len(self.u)
 
 
 @dataclass(frozen=True)
@@ -243,6 +264,19 @@ class Pane:
                 "write", lambda *_, v=self.opacity[layer], label=label: label.config(text=f"{v.get():.0f}%"))
             label.config(text=f"{DEFAULT_OPACITY[layer]}%")
 
+        # the point cloud, when loaded: fixed colouring per view
+        self.colouring = POINT_COLOURING[column]
+        row = len(rows)
+        self.shown[POINTS] = tk.BooleanVar(value=True)
+        self.opacity[POINTS] = var = tk.DoubleVar(value=100)
+        ttk.Checkbutton(controls, text=f"{POINTS} ({self.colouring})", variable=self.shown[POINTS],
+                        command=app.redraw).grid(row=row, column=0, sticky="w")
+        ttk.Scale(controls, from_=0, to=100, variable=var,
+                  command=lambda _: app.redraw()).grid(row=row, column=1, sticky="ew", padx=6)
+        label = ttk.Label(controls, width=5, anchor="e", text="100%")
+        label.grid(row=row, column=2)
+        var.trace_add("write", lambda *_, v=var, label=label: label.config(text=f"{v.get():.0f}%"))
+
         c = self.canvas
         c.bind("<Configure>", lambda e: app.redraw())
         c.bind("<ButtonPress-1>", app.drag_start)
@@ -276,8 +310,34 @@ class Pane:
         else:                                   # photo only, then the part's own crop over it
             self.view = self.app.stack.compose(view, {})
             self.paste_isolated(view, opacities)
+        if self.app.cloud is not None and self.shown[POINTS].get():
+            self.draw_points(view, self.opacity[POINTS].get() / 100)
         self.photo = ImageTk.PhotoImage(self.view)
         self.canvas.itemconfig(self.item, image=self.photo)
+
+    def draw_points(self, view, opacity):
+        """The loaded points over the view: POINT_PX squares; the nearest point wins a pixel."""
+        cloud = self.app.cloud
+        if opacity == 0 or len(cloud) == 0:
+            return
+        x = np.floor((cloud.u - view.x) * view.zoom).astype(np.int64)
+        y = np.floor((cloud.v - view.y) * view.zoom).astype(np.int64)
+        keep = (x > -POINT_PX) & (x < view.w) & (y > -POINT_PX) & (y < view.h)
+        x, y, colours = x[keep], y[keep], cloud.colours[self.colouring][keep]
+        # every pixel of every square, point by point (far to near): the last write wins
+        d = np.arange(POINT_PX)
+        xs = (x[:, None, None] + d[None, None, :]).repeat(POINT_PX, axis=1).ravel()
+        ys = (y[:, None, None] + d[None, :, None]).repeat(POINT_PX, axis=2).ravel()
+        rgb = np.repeat(colours, POINT_PX * POINT_PX, axis=0)
+        inside = (xs >= 0) & (xs < view.w) & (ys >= 0) & (ys < view.h)
+        xs, ys, rgb = xs[inside], ys[inside], rgb[inside]
+        drawn = np.zeros((view.h, view.w, 3), np.uint8)
+        hit = np.zeros((view.h, view.w), bool)
+        drawn[ys, xs] = rgb
+        hit[ys, xs] = True
+        out = np.asarray(self.view).astype(np.float32)
+        out[hit] = out[hit] * (1 - opacity) + drawn[hit] * opacity
+        self.view = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
 
     def paste_isolated(self, view, opacities):
         """Draw the isolated part's crop (full-resolution photo + its layers) where it is."""
@@ -316,6 +376,8 @@ class Viewer:
         self.camera_of, self.cams = camera_of, {}       # image path -> Camera, loaded when needed
         self.tile = self.origin = None          # the CityJSON, loaded at the first double-click
         self.isolated = None                    # Isolated: only this part is drawn
+        self.cloud_meta = None                  # point_cloud.CloudInfo, read when first needed
+        self.cloud = None                       # Cloud: the loaded points
         self.stack = None
         self.centre, self.zoom = None, 1.0      # shared by both views; None: fit at next draw
         self.drag_from = None
@@ -338,6 +400,9 @@ class Viewer:
         self.isolate_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Isolate part", variable=self.isolate_var, style="Toolbutton",
                         command=self.isolate_toggled).pack(side="left", padx=4)
+        self.cloud_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Point cloud", variable=self.cloud_var, style="Toolbutton",
+                        command=self.cloud_toggled).pack(side="left", padx=4)
         ttk.Button(bar, text="Screenshot", command=self.screenshot).pack(side="left", padx=4)
         self.note = ttk.Label(bar, foreground="#808080")
         self.note.pack(side="left", padx=4)
@@ -356,6 +421,8 @@ class Viewer:
         root.bind("<Escape>", lambda e: self.show_all())
         root.bind("<Key-i>", lambda e: (self.isolate_var.set(not self.isolate_var.get()),
                                         self.isolate_toggled()))
+        root.bind("<Key-c>", lambda e: (self.cloud_var.set(not self.cloud_var.get()),
+                                        self.cloud_toggled()))
 
     # -- images and layers --------------------------------------------------
 
@@ -374,6 +441,10 @@ class Viewer:
             self.centre = None
         if self.isolate_var.get() and self.selected():      # the same part, in this image
             self.isolate(self.selected(), zoom=True)
+        if self.cloud_var.get() and self.selected():        # its points, seen from here
+            self.load_cloud()
+        elif self.cloud is not None:            # projected for the previous image
+            self.cloud_off("point cloud unloaded: no building selected")
         self.redraw()
         self.layers_changed()
 
@@ -474,6 +545,8 @@ class Viewer:
             self.zoom_to(box)
         if self.isolate_var.get():
             self.isolate(oid)
+        if self.cloud_var.get():
+            self.load_cloud()
 
     def selected(self):
         """The selected (double-clicked) part ID, or None."""
@@ -501,10 +574,7 @@ class Viewer:
             self.root.update_idletasks()
             self.tile = load_cityjson(CITYJSON)
             self.origin = self.tile.local_origin()
-        path = self.images[self.index]
-        if path not in self.cams:
-            self.cams[path] = self.camera_of(path)
-        cam = self.cams[path]
+        cam = self.camera()
         self.status.config(text="rendering the part…")
         self.root.update_idletasks()
         r = render_part(self.tile, self.origin, cam, oid, shaded=True)
@@ -519,6 +589,73 @@ class Viewer:
             kx, ky = self.stack.size[0] / cam.size[0], self.stack.size[1] / cam.size[1]
             u0, v0, u1, v1 = r.box
             self.zoom_to((u0 * kx, v0 * ky, u1 * kx, v1 * ky))
+        self.redraw()
+
+    def camera(self):
+        """The camera of the current image, loaded once."""
+        path = self.images[self.index]
+        if path not in self.cams:
+            self.cams[path] = self.camera_of(path)
+        return self.cams[path]
+
+    def cloud_toggled(self):
+        """The Point cloud button: load the points around the selected part, or drop them."""
+        if not self.cloud_var.get():
+            self.cloud = None
+            self.redraw()
+        elif self.selected() is None:
+            self.cloud_var.set(False)
+            self.root.bell()
+            self.show_note("double-click a building first")
+        elif self.ready():
+            self.load_cloud()
+
+    def cloud_off(self, note):
+        self.cloud = None
+        self.cloud_var.set(False)
+        self.show_note(note)
+        self.redraw()
+
+    def load_cloud(self):
+        """Load the points that project into the selected part's box (the double-click zoom
+        box, with its margin) in this image. None there: toggle off, with a note."""
+        oid = self.selected()
+        if oid is None or PHOTO not in self.stack:
+            return
+        info = self.stack.ids_info
+        if info is None:
+            self.cloud_off(f"no {IDS} layer: render-overlay.py -k {IDS}")
+            return
+        box = info["boxes"][info["objects"].index(oid)] if oid in info["objects"] else None
+        if box is None:
+            self.cloud_off(f"{oid} is not in {self.names[self.index]}")
+            return
+        # the margin of zoom_to, in full-image pixels
+        k = self.stack.size[0] / info["size"][0]           # photo px per full-image px
+        u0, v0, u1, v1 = box
+        margin = max(PART_MARGIN * max(u1 - u0, v1 - v0), MIN_PART_MARGIN / k)
+        box = u0 - margin, v0 - margin, u1 + margin, v1 + margin
+
+        self.status.config(text="loading the point cloud…")
+        self.root.update_idletasks()
+        if self.cloud_meta is None:
+            self.cloud_meta = cloud_info(PC_COPC)
+        cam = self.camera()
+        points = load_region(self.cloud_meta, cam, box)
+        if points is None:
+            self.cloud_off(f"no point cloud here ({os.path.basename(PC_COPC)} covers 1 tile)")
+            return
+        uv, depth = cam.project(points.xyz)
+        order = np.argsort(-depth)              # far to near: the nearest is drawn last
+        kx, ky = self.stack.size[0] / cam.size[0], self.stack.size[1] / cam.size[1]
+        colours = {"class": class_colours(points.classification),
+                   "height": height_colours(points.xyz[:, 2], self.cloud_meta.bounds[2],
+                                            self.cloud_meta.bounds[5])}     # whole-tile z range
+        self.cloud = Cloud(oid, uv[order, 0] * kx, uv[order, 1] * ky,
+                           {name: c[order] for name, c in colours.items()},
+                           points.resolution is not None)
+        n = len(self.cloud)
+        self.show_note(f"{n:,} point{'s' if n != 1 else ''}" + (" (thinned)" if self.cloud.thinned else ""))
         self.redraw()
 
     def show_all(self):
@@ -553,10 +690,13 @@ class Viewer:
             pane.draw()
         if not self.ready():
             self.status.config(text="no photo layer")
-        elif self.isolated is not None:
-            self.status.config(text=f"one part only (Esc: all) · zoom {self.zoom:.0%}")
-        else:
-            self.status.config(text=f"zoom {self.zoom:.0%}")
+            return
+        text = f"zoom {self.zoom:.0%}"
+        if self.isolated is not None:
+            text = "one part only (Esc: all) · " + text
+        if self.cloud is not None:
+            text += f" · {len(self.cloud):,} points"
+        self.status.config(text=text)
 
     def drag_start(self, event):
         self.drag_from = event.x, event.y
