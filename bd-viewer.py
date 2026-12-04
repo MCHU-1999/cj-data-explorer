@@ -6,6 +6,8 @@ The layers of all buildings are generated beforehand by render-overlay.py.
   drag            pan                       f                  fit the whole image
   wheel           zoom at the cursor        left / right       previous / next image
   double-click    on a building: select it (show its BuildingPart ID) and zoom on it
+  ID box + Enter  type a BuildingPart ID (or a unique piece of one): select and zoom on it in
+                  this image; a message if no part matches or it isn't in this image
   i / Isolate     toggle: draw the layers of the selected part only (rendered on demand,
                   x-ray), following the selection; Esc: off, back to all buildings
   c / Point cloud toggle: load the LiDAR points (data_t0/PC.copc.laz) around the selected part,
@@ -135,12 +137,24 @@ class LayerStack:
         number = int(src.read(1, window=Window(col, row, 1, 1))[0, 0])
         if number == 0:
             return None
+        return self.ids_info["objects"][number - 1], self.box(number)
+
+    def box(self, number):
+        """Box (x0, y0, x1, y1) in photo pixels of object `number` (1-based), None if it isn't
+        in this image."""
         info = self.ids_info
         box = info["boxes"][number - 1]
-        if box is not None:                     # full-image pixels -> photo pixels
-            sx, sy = self.size[0] / info["size"][0], self.size[1] / info["size"][1]
-            box = box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy
-        return info["objects"][number - 1], box
+        if box is None:
+            return None
+        sx, sy = self.size[0] / info["size"][0], self.size[1] / info["size"][1]   # full -> photo px
+        return box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy
+
+    def find(self, text):
+        """Object IDs matching `text`: the exact ID, else the IDs containing it."""
+        objects = self.ids_info["objects"]
+        if text in objects:
+            return [text]
+        return [oid for oid in objects if text in oid]
 
     def __contains__(self, layer):
         return layer in self.files
@@ -394,9 +408,13 @@ class Viewer:
         ttk.Button(bar, text=">", width=3, command=lambda: self.step(1)).pack(side="left")
         ttk.Button(bar, text="Fit", command=self.fit).pack(side="left", padx=12)
         ttk.Label(bar, text="BuildingPart").pack(side="left")
-        self.part_var = tk.StringVar()          # read-only, but can be selected and copied
-        ttk.Entry(bar, textvariable=self.part_var, state="readonly", width=40,
-                  font=("TkFixedFont", 11)).pack(side="left", padx=4)
+        self.part = None                        # the selected part ID
+        self.part_var = tk.StringVar()          # shows it; type an ID + Enter to find one
+        self.entry = ttk.Entry(bar, textvariable=self.part_var, width=40, font=("TkFixedFont", 11))
+        self.entry.pack(side="left", padx=4)
+        self.entry.bind("<Return>", lambda e: self.query())
+        self.entry.bind("<KP_Enter>", lambda e: self.query())
+        self.entry.bind("<Escape>", lambda e: self.leave_entry())
         self.isolate_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Isolate part", variable=self.isolate_var, style="Toolbutton",
                         command=self.isolate_toggled).pack(side="left", padx=4)
@@ -414,15 +432,16 @@ class Viewer:
         self.panes = [Pane(self, column, ticked) for column, ticked in enumerate(DEFAULT_LAYERS)]
         for column in range(2):
             root.columnconfigure(column, weight=1, uniform="panes")
-        root.bind("<Key-f>", lambda e: self.fit())
-        root.bind("<Left>", lambda e: self.key_step(e, -1))
-        root.bind("<Right>", lambda e: self.key_step(e, 1))
-        root.bind("<Key-s>", lambda e: self.screenshot())
-        root.bind("<Escape>", lambda e: self.show_all())
-        root.bind("<Key-i>", lambda e: (self.isolate_var.set(not self.isolate_var.get()),
-                                        self.isolate_toggled()))
-        root.bind("<Key-c>", lambda e: (self.cloud_var.set(not self.cloud_var.get()),
-                                        self.cloud_toggled()))
+        for key, action in (("<Key-f>", self.fit),
+                            ("<Left>", lambda: self.step(-1)),
+                            ("<Right>", lambda: self.step(1)),
+                            ("<Key-s>", self.screenshot),
+                            ("<Escape>", self.show_all),
+                            ("<Key-i>", lambda: (self.isolate_var.set(not self.isolate_var.get()),
+                                                 self.isolate_toggled())),
+                            ("<Key-c>", lambda: (self.cloud_var.set(not self.cloud_var.get()),
+                                                 self.cloud_toggled()))):
+            root.bind(key, lambda e, action=action: self.key(e, action))
 
     # -- images and layers --------------------------------------------------
 
@@ -451,9 +470,10 @@ class Viewer:
     def step(self, d):
         self.open((self.index + d) % len(self.images))
 
-    def key_step(self, event, d):
-        if not isinstance(event.widget, (ttk.Scale, ttk.Combobox)):     # they use the arrows
-            self.step(d)
+    def key(self, event, action):
+        """A window-wide key: not while typing in the ID box, nor on widgets using arrows."""
+        if not isinstance(event.widget, (ttk.Entry, ttk.Scale, ttk.Combobox)):
+            action()
 
     def layers_changed(self):
         """Redraw; warn about ticked layers without a file, and untick them."""
@@ -494,8 +514,7 @@ class Viewer:
             self.show_note("nothing to save")
             return
         os.makedirs(SCREENSHOT_DIR, exist_ok=True)
-        part = self.part_var.get()
-        prefix = f"{part}_" if part and not part.startswith("(") else ""   # not the hint
+        prefix = f"{self.part}_" if self.part else ""
         name = f"{prefix}_{time.strftime('%Y%m%d-%H%M%S')}.png"
         view.save(os.path.join(SCREENSHOT_DIR, name))
         self.show_note(f"saved {name}")
@@ -531,16 +550,19 @@ class Viewer:
         if not self.ready():
             return
         if self.stack.ids is None:
-            self.part_var.set(f"(no {IDS} layer: render-overlay.py -k {IDS})")
+            self.show_note(f"no {IDS} layer: render-overlay.py -k {IDS}")
             return
         view = self.viewport(pane)
         found = self.stack.pick(view.x + event.x / self.zoom, view.y + event.y / self.zoom)
         if found is None:
             if not self.isolate_var.get():
-                self.part_var.set("")
+                self.select(None)
             return
-        oid, box = found
-        self.part_var.set(oid)
+        self.focus_part(*found)
+
+    def focus_part(self, oid, box):
+        """Select a part, zoom on its box (photo pixels), and let Isolate / Point cloud follow."""
+        self.select(oid)
         if box is not None:
             self.zoom_to(box)
         if self.isolate_var.get():
@@ -548,10 +570,46 @@ class Viewer:
         if self.cloud_var.get():
             self.load_cloud()
 
+    def query(self):
+        """Enter in the ID box: find the part (exact ID, or a unique piece of one) in this image
+        and focus it; otherwise a message, and the box shows the selection again."""
+        text = self.part_var.get().strip()
+        self.leave_entry()
+        if not text or text == self.part or not self.ready():
+            return
+        if self.stack.ids is None:
+            messagebox.showwarning("No ids layer", f"{self.names[self.index]} has no {IDS} layer:\n\n"
+                                   f"pixi run python render-overlay.py -k {IDS}", parent=self.root)
+            return
+        found = self.stack.find(text)
+        if not found:
+            messagebox.showwarning("Not found", f"No BuildingPart matches\n\n{text}", parent=self.root)
+            return
+        if len(found) > 1:
+            shown = "\n".join(found[:8]) + ("\n…" if len(found) > 8 else "")
+            messagebox.showwarning("Several matches", f"{len(found)} BuildingParts contain "
+                                   f"{text!r}:\n\n{shown}\n\nType more of the ID.", parent=self.root)
+            return
+        oid = found[0]
+        box = self.stack.box(self.stack.ids_info["objects"].index(oid) + 1)
+        if box is None:
+            messagebox.showwarning("Not in this image",
+                                   f"{oid}\n\nis not in {self.names[self.index]}.", parent=self.root)
+            return
+        self.focus_part(oid, box)
+
+    def leave_entry(self):
+        """Show the selection again in the ID box, and give the keys back to the views."""
+        self.part_var.set(self.part or "")
+        self.root.focus_set()
+
+    def select(self, oid):
+        self.part = oid
+        self.part_var.set(oid or "")
+
     def selected(self):
-        """The selected (double-clicked) part ID, or None."""
-        part = self.part_var.get()
-        return part if part and not part.startswith("(") else None     # not the hint
+        """The selected part ID (double-clicked or found by ID), or None."""
+        return self.part
 
     def isolate_toggled(self):
         """The Isolate button: isolate the selected part, or draw all buildings again."""
