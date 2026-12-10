@@ -21,14 +21,15 @@ import time
 
 from camera import load_camera
 from cj_measure import load_cityjson
-from config import (CITYJSON, EXTERNAL_XML, IMAGE, INTERNAL_XML, PC_COPC, SURFACES,
-                    TEST_LAYERS_DIR)
+from config import (EXTERNAL_XML, IMAGE, INTERNAL_XML, PC_COPC, SURFACES, TEST_LAYERS_DIR)
 from viewer.layers import (MIN_PART_MARGIN, LayerStack, Viewport, building_attributes,
                            compose_isolated, draw_points, paste_isolated,
                            paste_isolated_layers, square_around)
 from viewer.part_render import render_part
 from viewer.point_cloud import cloud_info, load_region, project_cloud
 
+
+CITYJSON = "/home/MCHu/Documents/projects/Points2Prints/data/tiles/Toulouse_selected/roof/roofprints-3-roof.city.json"
 PARTS = [
     "BATIMENT0000000347579487-0",
     "BATIMENT0000000347580223-0",
@@ -68,7 +69,7 @@ SIZE = 800                                      # screenshot side (pixels)
 SURFACES_EDGES = {SURFACES: 0.45, "edges": 1.0}     # layer: opacity, as in the viewer
 POINT_OPACITY = 1.0
 POINT_EDGES = {"edges": 1.0}                    # the part's edges, drawn over the points
-OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "make_table")
+OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "after_selected")
 TABLE = "0_table.csv"
 
 
@@ -156,7 +157,7 @@ def main():
     with open(path, "w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(["building_part", "surfaces_edges", "points_height", "points_class", *ATTRIBUTES])
-        writer.writerows(rows)
+        writer.writerows(sorted(rows))          # by part ID (zero-padded: string order works)
     print(f"-> {os.path.relpath(path)}")
 
 

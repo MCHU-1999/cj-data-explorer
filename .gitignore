@@ -23,6 +23,9 @@ data_t1_test/
 data_diff/
 
 viewer/make_table/
+viewer/before/
+viewer/after/
+viewer/after_selected/
 
 download_*.py
 

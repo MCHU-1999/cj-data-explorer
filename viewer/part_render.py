@@ -45,7 +45,11 @@ class Rendered:
 def render_part(tile, origin, cam, pid):
     """Rendered, or a message (str) when the part can't be shown in this image."""
     start = time.perf_counter()
-    part = tile.objects[pid]
+    try:
+        part = tile.objects[pid]
+    except KeyError:
+        return f"{pid} is not in this CityJSON file"
+    
     surfs = part.surfaces(LOD)
     if not surfs:
         return f"{pid} has no LoD {LOD} geometry"
