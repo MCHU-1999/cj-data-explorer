@@ -10,14 +10,10 @@ from __future__ import annotations
 
 import glob
 import os
-import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-
 import numpy as np
-import pyproj
 
-from config import GEOID_GRID, GEOID_URL
 
 MICMAC_SIDE_FILES = ("MTD-", "Masq-", "Ortho-", "Densite_")
 
@@ -46,20 +42,7 @@ def load_external_param(path):
     root = ET.parse(path).getroot()
     R = np.array([numbers(root, "L1"), numbers(root, "L2"), numbers(root, "L3")])
     C = numbers(root, "Centre")
-    C[2] -= geoid_height(C[0], C[1])                  # ellipsoidal height -> altitude
     return C, R
-
-
-def geoid_height(x, y):
-    """Geoid height N (m) above the GRS80 ellipsoid at Lambert-93 x, y (RAF20 grid)."""
-    if not os.path.exists(GEOID_GRID):                # first run only, then read locally
-        urllib.request.urlretrieve(GEOID_URL, GEOID_GRID)
-    geoid = pyproj.Transformer.from_pipeline(
-        "+proj=pipeline "
-        "+step +inv +proj=lcc +lat_0=46.5 +lon_0=3 +lat_1=49 +lat_2=44 "
-        "+x_0=700000 +y_0=6600000 +ellps=GRS80 "      # Lambert-93 -> geographic
-        f"+step +proj=vgridshift +grids={os.path.abspath(GEOID_GRID)} +multiplier=1")
-    return geoid.transform(x, y, 0.0)[2]
 
 
 def image_name(external_xml):
