@@ -70,7 +70,7 @@ SIZE = 800                                      # screenshot side (pixels)
 SURFACES_EDGES = {SURFACES: 0.45, "edges": 1.0}     # layer: opacity, as in the viewer
 POINT_OPACITY = 1.0
 POINT_EDGES = {"edges": 1.0}                    # the part's edges, drawn over the points
-OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "after_selected")
+OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "made_table", "after_p2p")
 TABLE = "0_table.csv"
 
 
