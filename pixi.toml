@@ -21,6 +21,10 @@ eigen = ">=5.0.1,<6"
 tbb-devel = ">=2023.1.0,<2024"
 python-pdal = ">=3.5.5,<4"
 pyproj = ">=3.8.0,<4"
+geopandas = ">=1.2.1,<2"
+shapely = ">=2.2.0,<3"
+laspy = ">=2.7.0,<3"
+lazrs-python = ">=0.9.0,<0.10"
 
 [pypi-dependencies]
 numpy = ">=2.5.5, <3"
