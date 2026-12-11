@@ -6,15 +6,16 @@ import os
 
 # Base data at t = T0
 T0_DIR = "data_t0"
-CITYJSON = f"{T0_DIR}/toulouse.city.json"
-PC_COPC = f"{T0_DIR}/PC.copc.laz"                 # LiDAR point cloud, altitude (NGF)
+CITYJSON = f"{T0_DIR}/toulouse-roof.city.json"
+# PC_COPC = f"{T0_DIR}/PC.copc.laz"                 # LiDAR point cloud, altitude (NGF)
+PC_COPC = "data_t1/type_c/merged.laz"
 
 # Default t = T1 inputs and outputs
 T1_INPUT_DIR = "/home/MCHu/Documents/projects/Toulouse_EO"
 T1_INTERNAL = f"{T1_INPUT_DIR}/Ori-Compense-Figee5-IGN69/AutoCal_Foc-123900_Cam-UCE.xml"
 T1_EXTERNAL = f"{T1_INPUT_DIR}/Ori-Compense-Figee5-IGN69"
 T1_OUTPUT_DIR = "data_t1"
-LAYERS_DIR = f"{T1_OUTPUT_DIR}/layers"
+LAYERS_DIR = f"{T1_OUTPUT_DIR}/layers_corrected"
 
 # Single-image test case
 TEST_T1_DIR = "data_t1_test"
