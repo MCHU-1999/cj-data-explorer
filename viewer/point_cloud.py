@@ -1,6 +1,7 @@
 """
-The LiDAR point cloud (COPC) around what an oriented image shows: read only the region that can
-project into a box of the image, and colour the points. Used by bd_viewer.py.
+The LiDAR point cloud (COPC, or plain LAS/LAZ) around what an oriented image shows: read only the
+region that can project into a box of the image, and colour the points. Used by bd_viewer.py.
+A plain LAS/LAZ has no spatial index, so it is read whole each time: fine for small clouds.
 
 The cloud is in Lambert-93 with altitudes (NGF), like the CityJSON and the cameras (camera.py
 converts the camera heights with the geoid), so no height conversion is needed.
@@ -33,22 +34,26 @@ class CloudInfo:
     path: str
     bounds: tuple                   # (minx, miny, minz, maxx, maxy, maxz)
     density: float                  # points per m² over the whole tile
+    copc: bool = True               # False: plain LAS/LAZ, read whole and cropped
 
 
 @dataclass
 class Points:
     xyz: np.ndarray                 # (n, 3) float64, world coordinates
     classification: np.ndarray      # (n,) uint8
-    resolution: float | None        # COPC resolution used, None: all points
+    resolution: float | None        # point spacing it was thinned to, None: all points
 
 
 def cloud_info(path):
-    """Bounds and density of a COPC file, from its header only."""
-    q = pdal.Reader.copc(filename=path).pipeline().quickinfo["readers.copc"]
+    """Bounds and density of a COPC or plain LAS/LAZ file, from its header only."""
+    try:
+        q, copc = pdal.Reader.copc(filename=path).pipeline().quickinfo["readers.copc"], True
+    except RuntimeError:            # not COPC (the first VLR is not 'copc')
+        q, copc = pdal.Reader.las(filename=path).pipeline().quickinfo["readers.las"], False
     b = q["bounds"]
     bounds = b["minx"], b["miny"], b["minz"], b["maxx"], b["maxy"], b["maxz"]
     area = (bounds[3] - bounds[0]) * (bounds[4] - bounds[1])
-    return CloudInfo(path, bounds, q["num_points"] / area if area > 0 else 0.0)
+    return CloudInfo(path, bounds, q["num_points"] / area if area > 0 else 0.0, copc)
 
 
 def load_region(info, cam, box):
@@ -67,13 +72,21 @@ def load_region(info, cam, box):
     if x1 <= x0 or y1 <= y0:
         return None
 
-    options = dict(filename=info.path, bounds=f"([{x0:.3f},{x1:.3f}],[{y0:.3f},{y1:.3f}])")
+    bounds = f"([{x0:.3f},{x1:.3f}],[{y0:.3f},{y1:.3f}])"
     expected = (x1 - x0) * (y1 - y0) * info.density
     resolution = None
     if expected > MAX_POINTS:                   # spacing that gives about MAX_POINTS
         resolution = float(np.sqrt((x1 - x0) * (y1 - y0) / MAX_POINTS))
-        options["resolution"] = resolution
-    pipeline = pdal.Reader.copc(**options).pipeline()
+    if info.copc:                               # reads only the octree nodes it needs
+        options: dict = dict(filename=info.path, bounds=bounds)
+        if resolution is not None:
+            options["resolution"] = resolution
+        pipeline = pdal.Reader.copc(**options).pipeline()
+    else:                                       # plain LAS/LAZ: read it all, then crop / thin
+        stages = pdal.Reader.las(filename=info.path) | pdal.Filter.crop(bounds=bounds)
+        if resolution is not None:
+            stages |= pdal.Filter.voxeldownsize(cell=resolution, mode="first")
+        pipeline = stages
     if pipeline.execute() == 0:
         return None
     a = pipeline.arrays[0]

@@ -192,7 +192,7 @@ def compose_isolated(rendered, opacities):
 PART_MARGIN = 0.15                              # around a part, of its larger side
 MIN_PART_MARGIN = 15                            # photo pixels
 POINT_PX = 2                                    # screen pixels per point side, at zoom <= 1
-MAX_POINT_PX = 12                               # ... at most, however far zoomed in
+MAX_POINT_PX = 8                               # ... at most, however far zoomed in
 
 
 def part_margin(box, min_margin=MIN_PART_MARGIN):
